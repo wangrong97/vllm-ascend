@@ -95,6 +95,10 @@ from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_format import parse_vq2a8_expert_name
+from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_format import (
+    normalize_deepseek_v4_weight_name,
+    parse_vq2a8_expert_name,
+)
 from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     enable_custom_op,

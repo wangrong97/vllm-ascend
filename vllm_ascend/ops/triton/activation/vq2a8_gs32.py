@@ -124,6 +124,7 @@ def _finish_full_ffn_kernel(
     middle_scales_ptr,
     input_flags_ptr,
     route_flags_ptr,
+    native_flags_ptr,
     route_metadata_ptr,
     block_flags_ptr,
     ROWS,
@@ -138,7 +139,7 @@ def _finish_full_ffn_kernel(
     column_block = tl.program_id(1)
     live_rows = tl.load(route_metadata_ptr).to(tl.int64)
     route_valid = (tl.load(route_metadata_ptr + 1) == 1) & (live_rows >= 0) & (live_rows <= ROWS)
-    route_valid = route_valid & (tl.load(route_flags_ptr) == 1)
+    route_valid = route_valid & (tl.load(route_flags_ptr) == 1) & (tl.load(native_flags_ptr) == 1)
     selected = route_valid & (row < live_rows)
     columns = column_block.to(tl.int64) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK).to(tl.int64)
     active = columns < WIDTH
@@ -150,7 +151,7 @@ def _finish_full_ffn_kernel(
     valid = route_valid & (tl.load(input_flags_ptr + row) == 1)
     valid = valid & (tl.min(tl.where(active, finite, True).to(tl.int32), axis=0) == 1)
     groups = tl.arange(0, SCALE_BLOCK).to(tl.int64)
-    scales = tl.load(middle_scales_ptr + row * SCALE_WIDTH + groups, mask=(groups < SCALE_WIDTH) & selected, other=127)
+    scales = tl.load(middle_scales_ptr + row * SCALE_WIDTH + groups, mask=groups < SCALE_WIDTH, other=127)
     valid = valid & (tl.min((scales != NONFINITE_SCALE).to(tl.int32), axis=0) == 1)
     tl.store(block_flags_ptr + row * COLUMN_BLOCKS + column_block, valid.to(tl.int32))
 
@@ -168,7 +169,7 @@ def _reduce_full_ffn_validity_kernel(block_flags_ptr, validity_ptr, FLAGS, BLOCK
     tl.store(validity_ptr, tl.min(valid, axis=0) == 1)
 
 
-def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metadata, validity):
+def finish_full_ffn(output, middle_scales, input_flags, route_flags, native_flags, route_metadata, validity):
     rows, width = output.shape
     column_block = min(FULL_FFN_CHECK_COLUMNS, triton.next_power_of_2(width))
     column_blocks = triton.cdiv(width, column_block)
@@ -178,6 +179,7 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
         middle_scales,
         input_flags,
         route_flags,
+        native_flags,
         route_metadata,
         block_flags,
         ROWS=rows,

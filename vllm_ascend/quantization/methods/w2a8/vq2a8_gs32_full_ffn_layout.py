@@ -15,28 +15,6 @@ N_TILE = 32
 K_TILE = 16
 SCALE_GROUP = 32
 FP32_ONE_BITS = 0x3F800000
-BITMAP_WORD_BITS = 32
-SWIGLU_CLIP_LIMIT = 10.0
-
-
-def swiglu_variant_for_limit(limit):
-    """Map the model's clipping semantics to the supported operator variants."""
-    limit = 0.0 if limit is None else limit
-    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit):
-        raise ValueError("Complete FFN SwiGLU limit must be a finite non-negative number.")
-    if limit == 0:
-        return 0
-    if limit == SWIGLU_CLIP_LIMIT:
-        return 1
-    raise ValueError("Grouped FFN supports SwiGLU limit 0 or 10; other limits require an operator extension.")
-
-
-def pack_precision_bitmap(flags, device):
-    words = [0] * ((len(flags) + BITMAP_WORD_BITS - 1) // BITMAP_WORD_BITS)
-    for index, flag in enumerate(flags):
-        if flag:
-            words[index // BITMAP_WORD_BITS] |= 1 << (index % BITMAP_WORD_BITS)
-    return torch.tensor(words, dtype=torch.uint32, device=device)
 
 
 def interleave_gate_up_blocks(value):
@@ -103,16 +81,19 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
 
     Call only after source-v3 field validation. The returned bank owns newly
     allocated storage, allowing the caller to release every source parameter.
-    Precision bitmaps are built once from CPU checkpoint metadata and remain
-    on device for the standard grouped operator, including graph replay.
+    CPU precision flags are consumed by the native plan during initialization;
+    they are never read back from the device in a model forward.
     """
-    variant = swiglu_variant_for_limit(swiglu_limit)
+    if isinstance(swiglu_limit, bool) or not isinstance(swiglu_limit, (int, float)):
+        raise ValueError("Complete FFN SwiGLU limit must be a finite non-negative number.")
+    if not math.isfinite(swiglu_limit) or swiglu_limit < 0:
+        raise ValueError("Complete FFN SwiGLU limit must be a finite non-negative number.")
     validate_full_ffn_spec(layer_spec)
     experts = tuple(layer_spec.expert_ids)
 
     device = layer.vq2a8_anchor.device
-    bank = {"expert_ids": experts, "fields": {}}
-    for kind, prefix, native_name in (("gate_up", "w13", "gate"), ("down", "w2", "down")):
+    bank = {"expert_ids": experts, "fields": {}, "weight_offsets": {}, "stage_mask": 0}
+    for kind, prefix, native_name, stage_shift in (("gate_up", "w13", "gate", 0), ("down", "w2", "down", 2)):
         spec = layer_spec.specs[kind]
         rows, columns = spec.rows, spec.columns
         quant_types = layer_spec.quant_types[kind]
@@ -149,7 +130,11 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
         bank["fields"].update(
             {f"{native_name}_weight": weight, f"{native_name}_table": table, f"{native_name}_row_scale": row_scale}
         )
-        bank[f"{native_name}_w4"] = pack_precision_bitmap(flags, device)
-    bank["swiglu_limit"] = 0.0 if swiglu_limit is None else float(swiglu_limit)
-    bank["swiglu_variant"] = variant
+        bank[f"{native_name}_w4"] = torch.tensor(flags, dtype=torch.bool, device="cpu")
+        bank["weight_offsets"][kind] = tuple(offsets)
+        if any(not flag for flag in flags):
+            bank["stage_mask"] |= 1 << stage_shift
+        if any(flags):
+            bank["stage_mask"] |= 1 << (stage_shift + 1)
+    bank["swiglu_limit"] = float(swiglu_limit)
     return bank

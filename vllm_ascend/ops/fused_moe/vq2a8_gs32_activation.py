@@ -71,12 +71,13 @@ def prepare_unchecked(hidden, *, source_rows=None, route_flags=None, route_metad
         return prepare_activation(hidden, source_rows=source_rows, route_flags=route_flags, **options)
 
 
-def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metadata, validity):
+def finish_full_ffn(output, middle_scales, input_flags, route_flags, native_flags, route_metadata, validity):
     """Sanitize live outputs and overwrite the owning forward's device status.
 
-    The grouped operator writes only live output/scale rows. Excluded rows
-    are zeroed without reading either output, including stale graph storage.
-    Live intermediate scale bytes preserve pre-clamp nonfinite diagnostics.
+    The native bridge initializes output/scale padding on every execution.
+    This also zeros excluded output rows without reading them and checks the
+    input flags and all intermediate scale bytes, so an earlier nonfinite
+    value cannot disappear behind SwiGLU clipping or quantization.
     Returns scratch block flags that the graph owner retains until release.
     """
     from vllm_ascend.ops.triton.activation.vq2a8_gs32 import finish_full_ffn as launch
@@ -86,6 +87,7 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
         "middle_scales": middle_scales,
         "input_flags": input_flags,
         "route_flags": route_flags,
+        "native_flags": native_flags,
         "route_metadata": route_metadata,
         "validity": validity,
     }
@@ -103,7 +105,7 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
         or middle_scales.shape[1] < 1
     ):
         raise ValueError("GS32 full FFN middle_scales must be uint8 [R,S], S>0.")
-    for name, shape in (("input_flags", (rows,)), ("route_flags", (1,))):
+    for name, shape in (("input_flags", (rows,)), ("route_flags", (1,)), ("native_flags", (1,))):
         if tensors[name].dtype != torch.int32 or tensors[name].shape != shape:
             raise ValueError(f"GS32 full FFN {name} must be int32 {shape}.")
     if route_metadata.dtype != torch.int64 or route_metadata.shape != (2,):
@@ -121,4 +123,4 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
         if any(name != writable and start < other_end and other_start < end for name, other_start, other_end in ranges):
             raise ValueError("GS32 full FFN output/validity must not overlap other tensors.")
     with torch.npu.device(output.device):
-        return launch(output, middle_scales, input_flags, route_flags, route_metadata, validity)
+        return launch(output, middle_scales, input_flags, route_flags, native_flags, route_metadata, validity)

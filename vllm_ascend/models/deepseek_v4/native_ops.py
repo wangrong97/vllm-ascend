@@ -42,6 +42,6 @@ def require_deepseek_v4_native_ops() -> str:
         raise RuntimeError(
             f"The Ascend950 main extension {extension.__file__} is missing DeepSeek-V4 NPU bindings: "
             f"{', '.join(missing)}. Build/install the full vllm_ascend_C extension and its ACLNN operators. "
-            "The extension and its operator package must come from the same build."
+            "Building the standalone GS32 library alone is insufficient."
         )
     return extension.__file__
