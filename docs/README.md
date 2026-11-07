@@ -13,6 +13,7 @@ VQ2A8 相关说明统一放在 [vq2a8/](vq2a8/) 目录：
 - [精度评测](vq2a8/vq2a8_accuracy.md)
 - [原始模型 baseline 精度评测](vq2a8/baseline_accuracy.md)
 - [混合专家权重导出规范](vq2a8/vq2_mixed_gs32_export_spec_20261112.md)
+- [混合专家权重导出规范(11103 性能线)](vq2a8/vq2_mixed_gs32_export_spec_20261103.md)
 
 ## Build the docs
 
