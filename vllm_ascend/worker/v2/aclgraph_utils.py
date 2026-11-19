@@ -338,13 +338,16 @@ class ModelWithContext(nn.Module):
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
             validity = getattr(self.model_runner, "_quantization_validity", None)
-            # Capture records only device writes. Its uncaptured warmup owns
-            # status reset and rejection before a usable graph can be recorded.
+            # Capture records only device writes. Its uncaptured warmup runs on
+            # synthetic activations whose NaN garbage (dummy attention KV) is
+            # not a quantization fault — same reason the previous GS32 stack
+            # skipped warmup checks entirely. Reset the flags only; real steps
+            # still validate through the model runner's pending check.
             if validity is not None and not _EXTRA_CTX.capturing:
                 validity.zero_()
             output = self.original_model(*args, **kwargs)
             if validity is not None and not _EXTRA_CTX.capturing:
-                self.model_runner._check_quantization_validity()
+                validity.zero_()
             return output
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.

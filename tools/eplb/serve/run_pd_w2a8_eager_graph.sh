@@ -62,9 +62,7 @@ export HCCL_EXEC_TIMEOUT=3600 ACL_DEVICE_SYNC_TIMEOUT=3600
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
-# D 侧 eplb 注入(混精 mp; off 不注入)
-D_EPLB_CFG='"eplb":"'$EPLB_MODE'"'
-[[ "$EPLB_MODE" != "off" ]] && D_EPLB_CFG="$D_EPLB_CFG,\"eplb_options\":$EPLB_OPTIONS"
+# D 侧 eplb 开关(EPLB_MODE; off 不注入, 具体注入在下方 D_EPLB_TOPLEVEL)
 
 # 投机开关: SPEC_TOKENS=dspark 启用 DSpark(vq2a8 唯一支持; D 侧 5 draft tokens)
 #   DSPARK_MODEL 覆盖 draft checkpoint 路径
@@ -99,28 +97,29 @@ COMMON=(
 [[ "${LOG_STATS:-1}" == "0" ]] && COMMON+=(--disable-log-stats)
 QUANT_ARGS=()                                   # fp8: 不传 --quantization(config.json 自动推导)
 [[ "$QUANT" == "vq2a8" ]] && QUANT_ARGS=(--quantization vq2a8)
-VQ2A8_COMMON="\"gs32_backend\": \"native\", \"gs32_fusion\": \"full_ffn\", \"gs32_library\": \"$BUILD/libvq2a8_gs32_stage.so\", \"gs32_binary\": \"$BUILD/mixed_w2w4_moe_ffn.o\""
-# vq2a8 注入块(fp8 时置空, additional-config 其余部分不变)
-VQ2A8_BLOCK_P=', "vq2a8": {"gs32_execution": "fused", '"$VQ2A8_COMMON"'}'
-VQ2A8_BLOCK_D=', "vq2a8": {"gs32_execution": "full_graph", '"$VQ2A8_COMMON"', '"$D_EPLB_CFG"'}'
-if [[ "$QUANT" != "vq2a8" ]]; then VQ2A8_BLOCK_P=""; VQ2A8_BLOCK_D=""; fi
+# op2 契约(vq2a8_gs32_contract.validate_gs32_options): additional_config.vq2a8 必须为空,
+# gs32_library/binary 由打包算子自带, 执行模式由 enforce_eager+cudagraph_mode 推导;
+# eplb 开关经环境变量传给 D 侧 worker(driver 读 MP_EPLB_MODE/MP_EPLB_OPTIONS_JSON)
+D_EPLB_ENV=()
+[[ "$EPLB_MODE" != "off" ]] && D_EPLB_ENV=(MP_EPLB_MODE="$EPLB_MODE" MP_EPLB_OPTIONS_JSON="$EPLB_OPTIONS")
 
 # ---- P: eager prefill(卡0-3, :9001, producer) ----
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 HCCL_NPU_SOCKET_PORT_RANGE=20000-22499 \
   python -u -m vllm.entrypoints.cli.main serve "$MODEL_P" "${COMMON[@]}" "${QUANT_ARGS[@]}" \
   --enforce-eager \
   --data-parallel-rpc-port 29550 --host 127.0.0.1 --port 9001 "${SPEC_P[@]}" \
-  --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false'"$VQ2A8_BLOCK_P"', "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
+  --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false, "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
   --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_producer", "kv_port": "20001", "engine_id": "0", "kv_connector_extra_config": {"prefill": {"dp_size": 4, "tp_size": 1}, "decode": {"dp_size": 4, "tp_size": 1}}}' &
 P_PID=$!
 echo "[PD] P(eager·$QUANT·dp4ep4) pid=$P_PID devices=0-3 :9001"
 
 # ---- D: graph B64 decode(卡4-7, :9002, consumer) ----
 ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 HCCL_NPU_SOCKET_PORT_RANGE=22500-25000 \
+  env "${D_EPLB_ENV[@]}" \
   python -u -m vllm.entrypoints.cli.main serve "$MODEL_D" "${COMMON[@]}" "${QUANT_ARGS[@]}" \
   --compilation-config "$D_COMPILATION" \
   --data-parallel-rpc-port 29551 --host 127.0.0.1 --port 9002 "${SPEC_D[@]}" \
-  --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false'"$VQ2A8_BLOCK_D"', "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
+  --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false, "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
   --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer", "kv_port": "20002", "engine_id": "1", "kv_connector_extra_config": {"prefill": {"dp_size": 4, "tp_size": 1}, "decode": {"dp_size": 4, "tp_size": 1}}}' &
 D_PID=$!
 echo "[PD] D(graph·B64·$QUANT·dp4ep4${EPLB_MODE:+ eplb=$EPLB_MODE}) pid=$D_PID devices=4-7 :9002"

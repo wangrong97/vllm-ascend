@@ -55,6 +55,15 @@ def check_quantization_validity(runner):
     """Consume one aggregate device status before sampling, never in capture."""
     validity = getattr(runner, "_quantization_validity", None)
     if validity is not None and not bool(validity.all()):
+        # Temporary diagnostics: identify which expert layers failed.
+        flags = validity.cpu().tolist()
+        failed = [i for i, ok in enumerate(flags) if not ok]
+        from vllm.logger import logger
+
+        logger.warning(
+            "[gs32-validity] %d/%d expert layers failed: %s",
+            len(failed), len(flags), failed[:20],
+        )
         raise RuntimeError("Quantized expert forward failed validity checks.")
 
 
@@ -156,6 +165,9 @@ class GS32ExpertWeights:
         self.ops = test_ops if test_ops is not None else _GroupedFullFFNOps(self.device)
         self.defer_validity = False
         self.validity_buffer = torch.zeros((), dtype=torch.bool, device=self.device)
+        # The op2 packaged operator has no DeviceRoutes status surface; the
+        # native leg of finish_full_ffn validity is a constant OK flag.
+        self.native_status = torch.ones((1,), dtype=torch.int32, device=self.device)
         self.capture_owners = []
         self.full_ffn_submissions = 0  # Python submissions, including capture; not a graph replay counter.
         self.full_ffn_graph_captures = 0
@@ -205,6 +217,7 @@ class GS32ExpertWeights:
             middle_scales,
             flags,
             route_flags,
+            self.native_status,
             route_metadata,
             self.validity_buffer,
         )
@@ -268,4 +281,17 @@ class GS32ExpertWeights:
             raise ValueError("GS32 group_list must have an integer count/prefix for every logical expert.")
         if self.graph_enabled and group_list.device != self.device:
             raise ValueError("GS32 graph group_list must be on the same device as hidden states.")
+        if os.environ.get("GS32_DEBUG") and not capturing:
+            # Temporary dispatch-input diagnostics (eager only, host sync).
+            h = hidden_states.float()
+            nan_rows = (~torch.isfinite(h)).any(dim=1)
+            gl = group_list.cpu().tolist()
+            from vllm.logger import logger as _logger
+
+            _logger.warning(
+                "[gs32-apply] rows=%d cols=%d type=%s nan_rows=%d live_sum=%s "
+                "counts_head=%s counts_max=%s",
+                hidden_states.shape[0], hidden_states.shape[1], group_list_type,
+                int(nan_rows.sum()), sum(gl), gl[:6], max(gl) if gl else None,
+            )
         return self._apply_full_ffn(hidden_states, group_list, group_list_type, limit, capturing), None

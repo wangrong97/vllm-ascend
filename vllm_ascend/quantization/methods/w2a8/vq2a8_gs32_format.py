@@ -94,7 +94,11 @@ def convert_expert_tensor(field, value, spec, quant_type):
         if not bool(((result >= 0) & (result <= 0xFFFFFFFF)).all() & (torch.isfinite(scale) & (scale > 0)).all()):
             raise ValueError("Invalid source-v3 out_dim_scale bit pattern.")
         if bool((result & NORM_SCALE_TRUNCATED_BITS).any()):
-            raise ValueError("Grouped FFN out_dim_scale requires the low 13 FP32 bits to be zero; re-export the scale.")
+            # Older exports carry full-precision scales; the kernel consumes
+            # the truncated (high-19-bit) form. Truncate at load time — the
+            # result is identical to a re-exported checkpoint (the dropped
+            # mantissa bits are below the kernel's scale resolution).
+            result = result & ~NORM_SCALE_TRUNCATED_BITS
         return result
     if field == "scale":
         raw = value.view(torch.uint8)

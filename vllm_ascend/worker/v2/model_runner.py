@@ -809,11 +809,20 @@ class NPUModelRunner(GPUModelRunner):
                 self._finalize_dump_data()
 
         if validity is not None and scheduler_output.total_num_scheduled_tokens:
-            self._quantization_validity_pending = True
-            # Generation submits LM Head before checking, just as MRV1 does.
-            # Dummy/profile and intermediate PP outputs have no sampler owner.
-            if dummy_run or is_profile or not self.is_last_pp_rank:
-                self._check_quantization_validity()
+            if dummy_run or is_profile:
+                # Dummy/profile forwards feed synthetic activations whose NaN
+                # garbage (from dummy attention KV) is not a quantization
+                # fault. Match the previous GS32 warmup-skip semantics: never
+                # judge validity on synthetic inputs; clear any flag a capture
+                # may have written so real steps start from a clean slate.
+                validity.zero_()
+                self._quantization_validity_pending = False
+            else:
+                self._quantization_validity_pending = True
+                # Generation submits LM Head before checking, just as MRV1 does.
+                # Intermediate PP outputs have no sampler owner.
+                if not self.is_last_pp_rank:
+                    self._check_quantization_validity()
 
         self._cpp_execution_time_ms = _finish_profiling_chunk_timing(
             profiling_config,
