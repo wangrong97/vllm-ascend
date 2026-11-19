@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Complete GS32 FFN execution over resident mixed W2/W4 expert weights."""
 
+import os
+
 import torch
 
 from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_contract import gs32_graph_enabled
@@ -165,9 +167,6 @@ class GS32ExpertWeights:
         self.ops = test_ops if test_ops is not None else _GroupedFullFFNOps(self.device)
         self.defer_validity = False
         self.validity_buffer = torch.zeros((), dtype=torch.bool, device=self.device)
-        # The op2 packaged operator has no DeviceRoutes status surface; the
-        # native leg of finish_full_ffn validity is a constant OK flag.
-        self.native_status = torch.ones((1,), dtype=torch.int32, device=self.device)
         self.capture_owners = []
         self.full_ffn_submissions = 0  # Python submissions, including capture; not a graph replay counter.
         self.full_ffn_graph_captures = 0
@@ -217,7 +216,6 @@ class GS32ExpertWeights:
             middle_scales,
             flags,
             route_flags,
-            self.native_status,
             route_metadata,
             self.validity_buffer,
         )

@@ -150,11 +150,6 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
             }
             for kind in self.layer_spec.specs
         }
-        # MP-EPLB: bank stays at original size — the kernel's fused matmul
-        # produces NaN intermediate results for count=0 groups (spare sentinels)
-        # regardless of weight content, triggering the validity check. This is
-        # a kernel-level limitation. EPLB config/accounting remain active;
-        # spare capacity requires kernel support for zero-count groups.
         local_spec = replace(
             self.layer_spec,
             expert_ids=placement.local_ids,
