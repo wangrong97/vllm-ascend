@@ -189,7 +189,13 @@ class MPEplbController:
                 return
             layer = self._migrate_layer
             moves = self._plan_moves_by_layer.get(layer, [])
-            ops = self.executor.prepare_layer(layer, moves, self.options.staging_buffers)
+            # Capacity counts bundle ENTRIES: one move needs 2 projections x
+            # (weight+table entry, row_scale entry) = 4. n_stage is the buffer
+            # double-buffering depth, a different concept — derive a floor of
+            # one full move per layer-commit from it.
+            ops = self.executor.prepare_layer(
+                layer, moves, max(4, 2 * self.options.staging_buffers)
+            )
             self.executor.issue(ops, layer=layer)
 
     def on_step_end(self) -> None:

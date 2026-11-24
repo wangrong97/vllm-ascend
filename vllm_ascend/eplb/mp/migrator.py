@@ -119,9 +119,9 @@ class MigrationExecutor:
         self._pending: list[ExpertMove] = []
         self._handle = None
         self._staging_used = 0
-        # (move, projection, bytes_entry, scale_entry) — consumed at commit by
-        # the install hook to copy staged bundles into their target bank slots.
-        self._install_plan: list[tuple[ExpertMove, str, int, int]] = []
+        # (move, projection, entry) — consumed at commit by the install hook
+        # to copy staged bundles into their target bank slots.
+        self._install_plan: list[tuple[ExpertMove, str, int]] = []
         # Device-side commits deferred to the decode stream (see commit_layer):
         # produced by the background thread, drained by the driver's flush().
         self._device_lock = threading.Lock()
@@ -154,24 +154,25 @@ class MigrationExecutor:
                 )
                 continue
             self._pending.append(move)
-            for projection, (bytes_entry, scale_entry) in entries.items():
-                self._install_plan.append((move, projection, bytes_entry, scale_entry))
+            for projection, entry in entries.items():
+                self._install_plan.append((move, projection, entry))
                 for field_name in BUNDLE_FIELDS[move.quant_type]:
-                    staging_index = scale_entry if field_name == "row_scale_bits" else bytes_entry
-                    ops.extend(self._ops_for_field(move, projection, field_name, staging_index))
+                    ops.extend(self._ops_for_field(move, projection, field_name, entry))
         self.state = MoveStage.READY if ops else MoveStage.TRANSFERRING
         return ops
 
     def _allocate_staging(self, move: ExpertMove, staging_capacity: int):
-        """Reserve staging entries for one move: per projection a (weight+table)
-        entry plus a row_scale entry. Returns None when capacity is exhausted
-        (the move is skipped whole — partial bundles corrupt banks)."""
-        entries: dict[str, tuple[int, int]] = {}
+        """Reserve one FULL bundle entry per projection (weight + table +
+        row_scale together). Split byte/scale entries misalign pool indices
+        for mxfp4 moves, whose bundle has no row_scale field (bring-up bug C).
+        Returns None when capacity is exhausted (the move is skipped whole —
+        partial bundles corrupt banks)."""
+        entries: dict[str, int] = {}
         for projection in PROJECTIONS:
-            if self._staging_used + 2 > staging_capacity:
+            if self._staging_used + 1 > staging_capacity:
                 return None
-            entries[projection] = (self._staging_used, self._staging_used + 1)
-            self._staging_used += 2
+            entries[projection] = self._staging_used
+            self._staging_used += 1
         return entries
 
     def _ops_for_field(self, move: ExpertMove, projection: str, field_name: str, staging_index: int):
@@ -215,7 +216,17 @@ class MigrationExecutor:
     def issue(self, ops: list[P2POp], layer: int | None = None) -> None:
         if self.state != MoveStage.READY or not ops:
             return
-        self._handle = self.comm.issue(ops, layer=layer)
+        try:
+            self._handle = self.comm.issue(ops, layer=layer)
+        except Exception:
+            # A failed issue must not wedge the state machine: reset so the
+            # next step's prepare_layer is accepted (this layer's moves are
+            # dropped — bring-up bug B, 11-24: one transient comm error used
+            # to cascade into every subsequent step).
+            self._pending = []
+            self._install_plan = []
+            self.state = MoveStage.WAITING
+            raise
         self.state = MoveStage.TRANSFERRING
 
     # -- commit side (forward_end) -------------------------------------------
@@ -232,7 +243,14 @@ class MigrationExecutor:
         if self.state != MoveStage.TRANSFERRING:
             raise RuntimeError("commit_layer requires an issued (or empty) transfer.")
         if self._handle is not None:
-            self.comm.wait(self._handle)
+            try:
+                self.comm.wait(self._handle)
+            except Exception:
+                self._handle = None
+                self._pending = []
+                self._install_plan = []
+                self.state = MoveStage.WAITING
+                raise
             self._handle = None
         result = LayerCommitResult(layer=layer)
         self._index_syncs.clear()

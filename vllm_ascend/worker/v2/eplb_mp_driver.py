@@ -359,7 +359,9 @@ def _resolve_plan_only() -> bool:
     logger.warning(
         "[mp-eplb] REAL MIGRATION enabled (bring-up): outputs will be "
         "incorrect — dispatch routing (#5) and vacated-slot semantics (#3) "
-        "are not wired; use only to validate P1 transfer + P2 index mechanics."
+        "are not wired, and per-rank planning can diverge (no global window "
+        "all_reduce yet) which may hang unmatched P2P ops; use only to "
+        "validate P1 transfer + P2 index mechanics on throwaway traffic."
     )
     return False
 
@@ -478,8 +480,10 @@ def create_mp_eplb_driver(model_runner):
             )
         from vllm.distributed import get_ep_group
 
+        # dist.P2POp needs the underlying torch ProcessGroup; get_ep_group()
+        # returns vllm's GroupCoordinator wrapper (bring-up bug A, 11-24).
         runtime.enable_real_migration(
-            get_ep_group(),
+            get_ep_group().device_group,
             lambda layer: layers[layer].full_ffn_bank,
             lambda layer: layouts[layer],
         )

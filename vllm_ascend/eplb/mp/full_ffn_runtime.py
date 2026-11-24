@@ -130,42 +130,70 @@ class FullFFNBankSlicer:
         return {"tensor": tensor, "rows": 0, "bytes": table_bytes}
 
     def _shape(self, layout, projection, member, quant_type):
+        """Merged FULL-bundle shape: one entry holds weight + table + row_scale
+        (single-entry staging, see MigrationExecutor._allocate_staging)."""
         native = PROJECTION_TO_NATIVE[projection]
         rows = layout.rows[{"w13": "gate_up", "w2": "down"}[projection]]
-        if member == "row_scale":
-            return {"rows": 1, "cols": rows}
-        table_bytes = layout.table_bytes[native]
+        shape = {
+            "rows": 0,
+            "cols": rows,
+            "weight_bytes": 0,
+            "table_bytes": layout.table_bytes[native],
+        }
         if member == "weight":
-            # One staging entry serves the whole (weight+table) bundle, sized
-            # for the arriving expert's quant type.
-            return {"rows": 0, "weight_bytes": layout.slot_bytes[native][quant_type], "table_bytes": table_bytes}
-        return {"rows": 0, "weight_bytes": 0, "table_bytes": table_bytes}
+            shape["weight_bytes"] = layout.slot_bytes[native][quant_type]
+        return shape
 
 
 class FullFFNStaging:
-    """Per-layer staging bundles sized once geometry is bound."""
+    """Staging bundles for incoming expert bytes, shared across layers.
+
+    All MoE layers of one model share the same bank geometry, so ONE pool of
+    entry bundles suffices (DeepInfer's one-mirror-refresh-per-layer trick):
+    memory stays at O(one layer's moves) instead of O(num_layers x moves).
+    Safety: the executor processes layers strictly sequentially
+    (prepare -> issue -> wait -> install -> next layer, enforced by the
+    MoveStage state machine), so a single pool cannot be double-used.
+    """
 
     def __init__(self, num_stages: int):
         self.num_stages = max(1, int(num_stages))
-        self._buffers: dict[int, list[dict[str, torch.Tensor]]] = {}
+        self._pool: list[dict[str, torch.Tensor]] = []
+        self._bound_shapes: list[dict] = []
 
     def bind_layer(self, layer: int, shapes, device):
+        # ``layer`` is accepted for interface stability; the pool is shared.
+        # Rebinding grows entry capacities element-wise (a later layer's
+        # mixed-quant move may need larger bundles); safe because transfers
+        # are strictly sequential across layers.
+        if self._pool:
+            grown = False
+            merged = []
+            for bound, shape in zip(self._bound_shapes, shapes):
+                merged.append({
+                    key: max(bound.get(key, 0), shape.get(key, 0))
+                    for key in ("rows", "cols", "weight_bytes", "table_bytes")
+                })
+                if merged[-1] != bound:
+                    grown = True
+            if not grown:
+                return
+            shapes = merged
+        self._bound_shapes = [dict(shape) for shape in shapes]
         buffers = []
         for shape in shapes:
-            entry = {}
-            if shape["rows"]:
-                # Bank row_scale rows are 1-D ([rows] int64 per slot); the
-                # "rows" field here is a discriminator, not a leading dim.
-                entry["row_scale"] = torch.empty(shape["cols"], dtype=torch.int64, device=device)
-            else:
-                entry["weight"] = torch.empty(shape["weight_bytes"], dtype=torch.uint8, device=device)
-                entry["table"] = torch.empty(shape["table_bytes"], dtype=torch.uint8, device=device)
+            # Full bundle entry: all three members always present (the
+            # executor stages whole bundles, mixed vq2/mxfp4 alike).
+            entry = {
+                "weight": torch.empty(shape["weight_bytes"], dtype=torch.uint8, device=device),
+                "table": torch.empty(shape["table_bytes"], dtype=torch.uint8, device=device),
+                "row_scale": torch.empty(shape["cols"], dtype=torch.int64, device=device),
+            }
             buffers.append(entry)
-        self._buffers[layer] = buffers * self.num_stages
+        self._pool = buffers * self.num_stages
 
     def slot(self, layer: int, staging_index: int):
-        pool = self._buffers[layer]
-        return pool[staging_index % len(pool)] if pool else None
+        return self._pool[staging_index % len(self._pool)] if self._pool else None
 
     def install(self, layer: int, staging_index: int, bank, layout, projection: str, slot: int):
         """P1: copy one staged bundle into its target packed slot."""
@@ -180,7 +208,7 @@ class FullFFNStaging:
             elif member == "weight":
                 target = bank["fields"][f"{native}_weight"]
                 target[offsets[slot] : offsets[slot + 1]].copy_(tensor)
-            else:
+            elif member == "table":
                 table[slot * table_bytes : (slot + 1) * table_bytes].copy_(tensor)
 
 
@@ -382,15 +410,14 @@ class MPRuntime:
         bank = weights.full_ffn_bank
         layout = layout_getter(layer)
         my_rank = self.controller.ep_rank
-        for move, projection, bytes_entry, scale_entry in install_plan:
+        for move, projection, entry in install_plan:
             if move.dst_rank == my_rank:
                 target_slot = move.dst_slot  # arriving: move.expert_id
             elif move.kind == MOVE_SWAP and move.src_rank == my_rank:
                 target_slot = move.src_slot  # arriving: move.evicted_expert
             else:
                 continue
-            staging.install(layer, bytes_entry, bank, layout, projection, target_slot)
-            staging.install(layer, scale_entry, bank, layout, projection, target_slot)
+            staging.install(layer, entry, bank, layout, projection, target_slot)
 
     def on_step_end(self) -> None:
         """Feed per-layer logical row counters, then advance the slow ring.

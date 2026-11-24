@@ -340,7 +340,8 @@ class TestFullFFNRuntimeWiring:
         source = bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]].clone()
         staging = FullFFNStaging(num_stages=2)
         staging.bind_layer(
-            0, [{"rows": 0, "weight_bytes": source.numel(), "table_bytes": layout.table_bytes["gate"]}],
+            0, [{"rows": 0, "cols": layout.rows["gate_up"], "weight_bytes": source.numel(),
+                 "table_bytes": layout.table_bytes["gate"]}],
             source.device,
         )
         staged = staging.slot(0, 0)
@@ -395,9 +396,9 @@ class TestStagingCapacityAndInstall:
         placement = _placement(spare=(2, 2))
         executor = MigrationExecutor(placement, {}, InMemoryCommBackend())
         moves = [self._fill_move(0, 1, 2), self._fill_move(1, 1, 3)]
-        # One vq2 FILL needs 2 projections x 2 entries = 4; capacity 4 fits
-        # exactly one move, the second is skipped whole (no partial bundle).
-        ops = executor.prepare_layer(0, moves, staging_capacity=4)
+        # One FILL needs 2 full-bundle entries (one per projection);
+        # capacity 2 fits exactly one move, the second is skipped whole.
+        ops = executor.prepare_layer(0, moves, staging_capacity=2)
         assert ops and executor.state == MoveStage.READY
         executor.issue(ops, layer=0)
         result = executor.commit_layer(0)
@@ -433,9 +434,9 @@ class TestStagingCapacityAndInstall:
         assert executor.drain_device_commits(max_layers=1) == 1
         assert [c[0] for c in calls] == [0, 1]
         assert executor.pending_device_commits() == 0
-        move, projection, bytes_entry, scale_entry = calls[0][1][0]
+        move, projection, entry = calls[0][1][0]
         assert move.expert_id == 0 and projection in ("w13", "w2")
-        assert scale_entry == bytes_entry + 1  # scale entry follows its bundle
+        assert isinstance(entry, int)  # single full-bundle entry index
 
 
 class TestDeviceResidentRing:
@@ -628,12 +629,12 @@ class TestRealMigrationP1Install:
         runtime.layers = {0: weights}
         staging = FullFFNStaging(num_stages=1)
         shapes = [
-            {"rows": 0, "weight_bytes": layout.slot_bytes["gate"]["vq2"],
+            {"rows": 0, "cols": layout.rows["gate_up"],
+             "weight_bytes": layout.slot_bytes["gate"]["vq2"],
              "table_bytes": layout.table_bytes["gate"]},
-            {"rows": 1, "cols": layout.rows["gate_up"]},
-            {"rows": 0, "weight_bytes": layout.slot_bytes["down"]["vq2"],
+            {"rows": 0, "cols": layout.rows["down"],
+             "weight_bytes": layout.slot_bytes["down"]["vq2"],
              "table_bytes": layout.table_bytes["down"]},
-            {"rows": 1, "cols": layout.rows["down"]},
         ]
         staging.bind_layer(0, shapes, bank["fields"]["gate_weight"].device)
         runtime._migration_staging = staging
@@ -649,11 +650,11 @@ class TestRealMigrationP1Install:
         # Distinct sentinels per member so a misrouted install cannot pass.
         staging.slot(0, 0)["weight"].fill_(11)
         staging.slot(0, 0)["table"].fill_(22)
-        staging.slot(0, 1)["row_scale"].fill_(33)
-        staging.slot(0, 2)["weight"].fill_(44)
-        staging.slot(0, 2)["table"].fill_(55)
-        staging.slot(0, 3)["row_scale"].fill_(66)
-        runtime._install_moves(0, [(move, "w13", 0, 1), (move, "w2", 2, 3)])
+        staging.slot(0, 0)["row_scale"].fill_(33)
+        staging.slot(0, 1)["weight"].fill_(44)
+        staging.slot(0, 1)["table"].fill_(55)
+        staging.slot(0, 1)["row_scale"].fill_(66)
+        runtime._install_moves(0, [(move, "w13", 0), (move, "w2", 1)])
         slot = 2
         g0, g1 = layout.offsets["gate"][slot], layout.offsets["gate"][slot + 1]
         assert bool((bank["fields"]["gate_weight"][g0:g1] == 11).all())
@@ -671,7 +672,7 @@ class TestRealMigrationP1Install:
             src_rank=0, src_slot=1, dst_rank=1, dst_slot=0, evicted_expert=7,
         )
         staging.slot(0, 0)["weight"].fill_(99)
-        runtime._install_moves(0, [(move, "w13", 0, 1)])
+        runtime._install_moves(0, [(move, "w13", 0)])
         # My rank is src (0): the incoming evicted expert lands in src_slot 1.
         g0, g1 = layout.offsets["gate"][1], layout.offsets["gate"][2]
         assert bool((bank["fields"]["gate_weight"][g0:g1] == 99).all())
@@ -773,3 +774,41 @@ class TestWorkerLifecycleOnCPU:
         assert worker._thread.is_alive()
         worker.close()
         assert not worker._thread.is_alive()
+
+
+class TestIssueFailureRecovers:
+    def test_failed_issue_resets_state_machine(self):
+        class _FailingBackend(InMemoryCommBackend):
+            def issue(self, ops, *, layer=None):
+                raise RuntimeError("transient HCCL error")
+
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        executor = MigrationExecutor(_placement(), {}, _FailingBackend())
+        ops = executor.prepare_layer(0, [self._fill(0, 1, 2)], staging_capacity=8)
+        with pytest.raises(RuntimeError, match="transient HCCL error"):
+            executor.issue(ops, layer=0)
+        assert executor.state == MoveStage.WAITING  # not wedged at READY
+        # The next step's prepare is accepted (moves of the failed layer dropped).
+        ops = executor.prepare_layer(1, [], staging_capacity=8)
+        executor.commit_layer(1)
+
+    def test_failed_wait_resets_state_machine(self):
+        class _FailingWait(InMemoryCommBackend):
+            def wait(self, handle):
+                raise RuntimeError("transient wait error")
+
+        executor = MigrationExecutor(_placement(), {}, _FailingWait())
+        ops = executor.prepare_layer(0, [self._fill(0, 1, 2)], staging_capacity=8)
+        executor.issue(ops, layer=0)
+        with pytest.raises(RuntimeError, match="transient wait error"):
+            executor.commit_layer(0)
+        assert executor.state == MoveStage.WAITING
+        executor.prepare_layer(1, [], staging_capacity=8)
+
+    @staticmethod
+    def _fill(expert, dst_rank, dst_slot):
+        return type("M", (), {
+            "kind": MOVE_FILL, "expert_id": expert, "quant_type": "vq2",
+            "src_rank": 0, "src_slot": expert, "dst_rank": dst_rank,
+            "dst_slot": dst_slot, "evicted_expert": None,
+        })()

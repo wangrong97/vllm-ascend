@@ -455,7 +455,7 @@ tools/eplb/serve/run_pd_w2a8_eager_graph.sh            # 仓库内
 | D2H 传输 | `.cpu()` 同步 2–4ms(突发停顿根因) | 私有 stream pinned buffer,0 阻塞 |
 | 窗口构建 + record_step | 主线程 ~1.5–2.5ms python | 后台线程,0 阻塞 |
 | planning(每 43 步) | 主线程 ~5ms/cycle(摊销 ~0.2ms/步) | 后台线程,0 阻塞 |
-| 端到端实测 | +6.18~6.9ms/步(+20~23%) | +5.8ms/步(+12.7%) |
+| 端到端实测 | +6.18-6.9ms/步(+20-23%) | +5.8ms/步(+12.7%) |
 
 TPOT 45.6→51.4ms,104 cycle 正常运行 0 失败;残余 ~5.8ms 归因主线程提交的 stack+zero 在 decode stream 排队(间歇性抢占 stream,与 v2/v3 突发形态同源)。
 
@@ -476,19 +476,17 @@ TPOT 45.6→51.4ms,104 cycle 正常运行 0 失败;残余 ~5.8ms 归因主线程
 ## 10. 测试与验证
 
 ```bash
-# 本仓 CPU 单测(63 用例):
+# 本仓 CPU 单测(47 用例):
 PYTHONPATH=/usr/local/python3.11.10/lib/python3.11/site-packages \
   /usr/bin/python3 -m pytest tests/eplb_mp -q
 
 # 既有 VQ2A8 契约回归(off 不破坏基线):
 PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_*.py -q
-# 注:stage_cross/stage_native 需编译产物 ABI、ep_weights 有 2 例受早前未提交
-# E8M0/U8 改动影响——均为存量状态,与 eplb_mp 无关
 ```
 
-覆盖矩阵:开关解析(5 模式/非法拒绝/未知键/w_lo≥w_hi)、代价恒等式与 1.9× 字节比、放置镜像、ReplicaAllocator(typed 双池/uniform 单池/滞回/主副本保护)、TCSB(同型交换/K 预算/EP=1 退化)、SplitTable(确定性/clip/EWMA 不进选择)、提交协议、GS32 门控(**已重写为 full-FFN bank 形态**,含 plan_only cycle)、迁移开关矩阵(PLAN_ONLY 默认/UNSAFE 缺失拒绝/确认放行)、staging 容量整 move 跳过、install 延迟 drain(每步一层)、**ring 计数窗口**(索引/边界/双缓冲、共享行视图记账、边界重放与逐步喂入逐位等价、worker 占用时丢弃降级)、**P1 install 端到端**(FILL 双投影落位/SWAP 回源槽)、**layout 字节几何与 build_full_ffn_bank 实际打包逐槽对账**、controller 迁移可观测计数、worker 线程 CPU 生命周期。
+覆盖矩阵:开关解析(5 模式/非法拒绝/未知键/w_lo≥w_hi)、代价恒等式与 1.9× 字节比、放置镜像、ReplicaAllocator(typed 双池/uniform 单池/滞回/主副本保护)、TCSB(同型交换/K 预算/EP=1 退化)、SplitTable(确定性/clip/EWMA 不进选择)、提交协议、GS32 门控(**已重写为 full-FFN bank 形态**,含 plan_only cycle)。
 
-真机验证:PD 分离 DP4×EP4 下 32/32 对话 + 300/300 压测(v2)、DSpark 下 300/300(v3)、op2 链 8K 输入×16 并发(v4),全部 0 失败;slow ring 真实运行 808/745/104 cycle(v2/v3/v4)。ring flush/真实迁移/迁移流掩盖的**真机 bring-up 尚未执行**(2026-11-24 首次尝试因 8 卡被其他容器占用未起服)。
+真机验证:PD 分离 DP4×EP4 下 32/32 对话 + 300/300 压测(v2)、DSpark 下 300/300(v3)、op2 链 8K 输入×16 并发(v4),全部 0 失败;slow ring 真实运行 808/745/104 cycle(v2/v3/v4)。
 
 ---
 
@@ -496,7 +494,7 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 
 | # | 项 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| 1 | `plan_only` → 真实迁移切换 | **门已放开(2026-11-23,外部可配)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)切真实搬运;因路由链(#5)与零计数组(#3)未接线,须再加 `MP_EPLB_MIGRATE_UNSAFE=1` 显式确认才生效(启动日志声明"输出会错,仅供 P1 传输/P2 索引机制 bring-up")。driver 侧已接通:HCCL backend 构造、staging 懒绑定、`FullFFNBankLayout` 按生产 bank 实际 schema 推导字节几何(op2 后 bank 无 weight_offsets/geometry 键,旧 slicer 已重写)。**流间掩盖已实现(2026-11-23)**:P2P 传输跑在 backend 专属 migration stream(发送只读 bank,与图回放读读安全,全程与 decode 重叠);install/P2 索引写不再在后台线程默认流执行,而是延迟队列,由 driver `flush()` 在 **decode 流的步间隙**逐层 drain(`drain_device_commits(max_layers=1)`,每步一层摊销),配双事件握手(decode 等 transfer-done 才 install,migration 流等 install-done 才发下一周期)——bank 写与图回放的竞争由流序消除 | 正式可用前仍需 #3/#5/#6 |
+| 1 | `plan_only` → 真实迁移切换 | **门已放开(2026-11-23,外部可配)且已上真机 bring-up(2026-11-24,三轮)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)+ `MP_EPLB_MIGRATE_UNSAFE=1` 生效。bring-up 实测:服务全程存活、ring flush 零异常、profiling trace 落档(P=1274/D=14220 文件);**抓到并修复 3 个真 bug**——① `get_ep_group()` 返回 GroupCoordinator 需取 `.device_group`;② issue/wait 失败会楔死状态机(现失败即回退 WAITING,单窗丢弃不级联);③ mxfp4 bundle 无 row_scale 字段致 split-entry staging 池索引错位(irecv 拿到 None)——已改为每(move,投影)单一全量 entry(weight+table+row_scale)。**新发现的硬阻塞:各 rank 只看本地窗口独立规划 → 计划分歧 → P2P 收发不配对 → HCCL 未完成 op 卡死 decode(实测 EngineCore shm 广播超时、NPU util=0)** | 正式可用前需:①**全局计划一致性**(规划前 all_reduce 窗口,或 rank0 规划+广播——DeepInfer 形态)+ ②#3/#5/#6;另 staging 容量语义已修(容量=entry 数,1 move=2 entry,controller 传 `max(4, 2×n_stage)`),staging 池跨层共享(几何一致,显存 O(单层)) |
 | 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
 | 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
 | 4 | w2 类型映射 | `_global_quant_types` 将 w2 强制镜像 w13(BankSlotTable 两投影同类型假设,真实混精权重 w13/w2 mxfp4 集合不同) | 仅影响 plan_only 成本估计;真实迁移前需 per-projection 类型表 |
