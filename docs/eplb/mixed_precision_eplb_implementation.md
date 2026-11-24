@@ -1,330 +1,514 @@
 # 混精 EPLB(VQ2A8 × 冗余专家 × token 分流)实现说明:修改逻辑、调用链与开关
 
 > 对应设计文档:`/mnt/share/w00608002/work/eplb/EPLB混精结合_规划与权重搬运算法设计.md`
-> 代码基线:`feat/vq2a8_v0.1`;实现包:`vllm_ascend/eplb/mp/`;测试:`tests/eplb_mp/`(45 用例)
+> 代码基线:分支 `eplb_export_mix_precision_v0.30.0_1119`(HEAD `6a6bba0e3`,2026-11-19;另有 2 处未提交的 E8M0/U8 加载别名,见 §2.4)
+> 实现包:`vllm_ascend/eplb/mp/`(9 文件);运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`;测试:`tests/eplb_mp/`(47 用例)
 > 本文回答三个问题:**改了什么、怎么被调用、开关如何让修改生效/失效**。
+> 性能验证结论(2026-11-18~19 四轮采集)见 §9;产物在 `output/eplb-perf-1118-1500/`。
 
 ---
 
 ## 目录
 
 1. [修改总览](#1-修改总览)
-2. [开关体系与解析链](#2-开关体系与解析链)
-3. [off 基线路径(默认,零行为差异)](#3-off-基线路径默认零行为差异)
-4. [生效路径详解(六条链)](#4-生效路径详解六条链)
-5. [uniform 变体(不考虑量化位宽)](#5-uniform-变体不考虑量化位宽)
-6. [端到端调用链图](#6-端到端调用链图)
-7. [如何启用](#7-如何启用)
-8. [测试与验证](#8-测试与验证)
-9. [已知边界与接线 TODO](#9-已知边界与接线-todo)
+2. [演进时间线(V1 → 当前)](#2-演进时间线v1--当前)
+3. [开关体系与解析链](#3-开关体系与解析链)
+4. [off 基线路径(默认,零行为差异)](#4-off-基线路径默认零行为差异)
+5. [生效路径详解(六条链)](#5-生效路径详解六条链)
+6. [uniform 变体(不考虑量化位宽)](#6-uniform-变体不考虑量化位宽)
+7. [端到端调用链图](#7-端到端调用链图)
+8. [如何启用](#8-如何启用)
+9. [性能验证结论(v1–v4 四轮)](#9-性能验证结论v1v4-四轮)
+10. [测试与验证](#10-测试与验证)
+11. [已知边界与接线 TODO](#11-已知边界与接线-todo)
 
 ---
 
 ## 1. 修改总览
 
-### 1.1 新增文件(`vllm_ascend/eplb/mp/`,约 1600 行)
+### 1.1 算法层:`vllm_ascend/eplb/mp/`(与传输/运行时解耦)
 
 | 文件 | 核心对象 | 职责 |
 | --- | --- | --- |
-| `config.py` | `MPEplbOptions` / `get_mp_eplb_options()` / `MP_EPLB_MODES` / `OFF_OPTIONS` | 开关与参数解析校验(五种模式) |
+| `config.py` | `MPEplbOptions` / `get_mp_eplb_options()` / `MP_EPLB_MODES` | 开关与参数解析校验(五种模式;输入是含 `eplb`/`eplb_options` 键的 dict——由 driver 从环境变量拼装) |
 | `cost_model.py` | `CostTable.defaults()/.uniform()`、`amortized_unit_cost()`、`window_load()`、`expert_bytes()`/`bundle_bytes()` | 共享代价模型(`load`=token 量,`c_type`=单位代价) |
 | `placement.py` | `BankSlotTable`、`build_linear_baseline()` | 放置真值主机镜像:容量预留、fill/evict/swap 值级变更、设备索引物化(`device_index()`) |
 | `planner.py` | `ReplicaAllocator`(阶段 A)、`TCSBPlanner`(阶段 B)、`ExpertMove`、`MigrationPlan`、`primary_rank()` | 冗余分配(摊派贪心)与同类型交换规划 |
 | `split_table.py` | `SplitTable`、`weighted_pick()` | 快环分流:route/weight/cdf/ewma 四张固定形状表 + 确定性加权哈希选择 |
 | `migrator.py` | `BundleSpec`、`P2POp`、`CommBackend`/`InMemoryCommBackend`、`MigrationExecutor`(`MoveStage`) | bundle 级搬运:evict→swap→fill 两阶段提交状态机(通信后端可注入) |
-| `controller.py` | `MPEplbController` | 慢环周期状态机(heat→plan→逐层 migrate→EWMA 快照刷新);`run_static_once()` |
+| `controller.py` | `MPEplbController` | 慢环周期状态机;**新增 `plan_only` 模式与逐 cycle 可观测日志**(见链⑤) |
+| **`full_ffn_runtime.py`** | `FullFFNBankSlicer`、`FullFFNStaging`、`HCCLCommBackend`、`MPRuntime` | **full-FFN bank 生产接线件**:打包 bank 字节区间切片、staging 装载、HCCL batch isend/irecv、每 rank 桥接层 |
 | `__init__.py` | — | 包导出 |
 
-### 1.2 修改的既有文件(全部修改点位于开关之后)
+### 1.2 运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`(异步 plan-only)
+
+| 对象 | 职责 |
+| --- | --- |
+| `create_mp_eplb_driver(model_runner)` | `load_model` 末尾调用;读环境变量定模式,发现 GS32 专家层,注入记账,构造 `MPRuntime`+`MpEplbDriver`;off/static/无专家层 → 返回 None |
+| `_patch_load_accounting(weights)` | **注入式记账**(op2 GS32 无 EPLB 开关):给每层加 `moe_load` 设备缓冲并包装 `apply`——计数是普通 torch 算子,随 decode 图捕获一起回放 |
+| `MpEplbDriver.flush()` | 主线程每步一次:stack + zero 两个异步 device 算子 + event 记录,然后把 staged 张量交给后台线程——**主线程不同步设备** |
+| `_AsyncFlushWorker` | daemon 线程 + 私有 NPU stream + pinned buffer(上游 vLLM `async_worker` 模式):跨 stream event 对齐 → 异步 D2H → python 窗口 → 推进慢环 |
+| `_global_quant_types()` | 从 checkpoint `experts.json` 构造全局 expert→类型映射(layer0 代表;w2 镜像 w13——plan_only 简化) |
+
+### 1.3 修改的既有文件(全部修改点位于开关之后)
 
 | 文件 | 修改点 | 性质 |
 | --- | --- | --- |
-| `quantization/methods/w2a8/vq2a8_gs32_format.py` | `validate_gs32_options()`:optional 集合增加 `"eplb"`/`"eplb_options"` 两键 | 放行配置键 |
-| `quantization/methods/w2a8/vq2a8_gs32.py`(scheme) | ①`__init__` 调 `get_mp_eplb_options()` 存 `self.mp_eplb`;②`get_weight()` 容量预留(spare 尾槽);③`process_weights_after_loading()` 透传 `mp_eplb` 给 `GS32ExpertWeights` | 开关读取 + 资源预留 |
-| `ops/fused_moe/vq2a8_gs32.py`(GS32ExpertWeights) | ①`__init__` 新参 `mp_eplb`,派生 `eplb_enabled`,创建 `moe_load` 与空槽设备索引、plan 按容量;②`apply()` 输入校验后单点记账;③类尾新增 `commit_fill/commit_evict/commit_swap` 三个 P2 提交钩子 | 运行时集成 |
+| `worker/v2/model_runner.py` | ①`load_model` 尾部 `create_mp_eplb_driver(self)`(`:325-329`);②`execute_model` 返回前 `driver.flush()` 无条件逐 rank 执行(`:848-855`,dummy/profile 也跑);③GS32 prefill warmup 对 AsStrided 平铺错误 fail-safe 跳过(56103) | 运行时挂载点 |
+| `worker/worker.py` | GS32 prefill warmup **全 rank 一致跳过**(集合前向,单 rank 跳会导致 HCCL aicpu 异常挂死) | 稳定性修复 |
+| `quantization/methods/w2a8/vq2a8_gs32_contract.py` | op2 契约:`validate_gs32_options` **拒绝一切** `additional_config.vq2a8` 选项;`gs32_graph_enabled` 从 `enforce_eager`+`cudagraph_mode` 推导执行形态 | 开关迁移的根因 |
+| `quantization/methods/w2a8/vq2a8_gs32_format.py` | `out_dim_scale` 低 13 位加载截断;**未提交**:E8M0 scale 接受 U8 字节等价别名(`convert_expert_tensor` 内 `view` 转换) | op2 bring-up / 加载兼容 |
+| `quantization/configs/vq2a8_config.py` | `kv_transfer_config` 放行 PD 分离;**未提交**:source-v3 校验接受 U8↔F8_E8M0 同布局别名 | 同上 |
+| `worker/v2/aclgraph_utils.py` | capture warmup 后仅清标志不拒绝(dummy NaN 误报) | op2 bring-up |
+| `tools/eplb/serve/run_pd_w2a8_eager_graph.sh` | v6 PD 启动器:`EPLB_MODE`/`EPLB_OPTIONS` 经环境变量只注入 D 侧 worker(§8) | 启动入口 |
 
-### 1.3 测试(`tests/eplb_mp/`,45 用例)
-
-`test_mp_unit.py`(开关/代价/放置)、`test_mp_algorithms.py`(规划器/分流表/uniform)、`test_mp_cycle.py`(周期/提交协议/GS32 门控)、`conftest.py`(未构建源码树的 `_build_info` stub)。
+> **V1 文档所述的 scheme/ops 侧修改(`get_weight` spare 尾槽、`GS32ExpertWeights.mp_eplb/eplb_enabled/moe_load/commit_*` 钩子、`validate_gs32_options` 放行 eplb 键)已全部随 op2 重构移除**——当前 `ops/fused_moe/vq2a8_gs32.py` 不含任何 "eplb" 字样,GS32ExpertWeights 重建为 identity-routes 形态(§2 时间线第 6 步)。
 
 ---
 
-## 2. 开关体系与解析链
+## 2. 演进时间线(V1 → 当前)
 
-### 2.1 五种模式
+| 步 | 提交 | 内容 | 对本文档的影响 |
+| --- | --- | --- | --- |
+| 0 | `3b952ef83` | MP 算法层移植到 perf 分支(V1 文档所述形态:additional_config 开关、GS32 内置记账/提交钩子、spare 尾槽) | V1 基线 |
+| 1 | `7b6a6f8f5`/`9e2e4b265`/`02c2fef8a` | GS32 权重布局迁移到**单一打包 full-FFN bank**;新增 `full_ffn_runtime.py`(slicer/staging/HCCL/MPRuntime);cycle 测试重写 | 搬运对象从"每投影 tensor"变为"打包 bank 字节区间" |
+| 2 | `79450ab65` | spare 槽 `-1` 哨兵会让内核路由元数据损坏(严格递增被破坏)→ 改"合法占位 ID + `full_ffn_spare_indices` 位置集" | 链④提交钩子判据变化 |
+| 3 | `18c9f255d` | 回退 MXFP4 spare donor 代码(死代码) | — |
+| 4 | `8b5f75981` | **启动挂死根因**:spare 进入 parameter shape → weight loader 形状不匹配静默杀 worker → DP Coordinator 挂;`get_weight` 移除 spare。另:GS32 warmup 全 rank 一致跳过、AsStrided fail-safe | **spare 容量从 bank 构建中整体移除** |
+| 5 | `5fb575459`/`895767b85` | v6 PD 分离启动器(P eager 卡0-3 + D 图模式 B64 卡4-7,MooncakeHybrid) | §8 启动入口 |
+| 6 | `3fc41f4e7` | **op2 grouped-FFN 架构适配**:算子调用层重构(-263 行),`GS32ExpertWeights` 重建为 identity-routes 形态(`prepare_identity_metadata` + `full_ffn_expert_ids`/`full_ffn_logical_slots` 设备张量);scheme/ops 的 EPLB 表面全部移除 | 记账/提交改由 driver/runtime 注入 |
+| 7 | `3cb7b208c` | controller `plan_only` 模式 + 逐 cycle 可观测日志;MPRuntime 修 **local slot → global expert** 窗口映射(原 enumerate 版本把每 rank 专家错报成 0..N)、`num_experts = 本地数 × ep_size` | 链⑤ |
+| 8 | `e5e295a1b` | **异步 MP-EPLB driver(plan-only)**:独立线程+私有 stream+pinned buffer(上游 async_worker 模式);开关改环境变量(op2 契约拒绝 additional_config.vq2a8 选项) | §3/§4/§5 全部重写为当前形态 |
+| 9 | `6a6bba0e3` | op2 grouped-FFN kernel 层同步上游 `0ed884e58`(部分移植致 finish 契约错配的整链修复) | op2 链可用 |
+| — | 未提交 | E8M0/U8 字节等价别名(vq2a8_config + format) | §2.4 注 |
+
+---
+
+## 3. 开关体系与解析链
+
+### 3.1 五种模式(不变)
 
 ```
-vq2a8.eplb = "off"             # 默认。所有新增代码不执行,运行路径与基线一致
-             | "static"         # 类型感知:启动期一次性规划(初始冗余分配)
-             | "dynamic"        # 类型感知:周期 swap/fill/evict + 分流
-             | "static_uniform"     # 不考虑量化位宽的两种变体
-             | "dynamic_uniform"
+MP_EPLB_MODE = "off"(默认)| "static" | "dynamic" | "static_uniform" | "dynamic_uniform"
 ```
 
-`MPEplbOptions` 派生位:`enabled = mode != "off"`(总闸)、`dynamic = mode.startswith("dynamic")`、`uniform = mode.endswith("_uniform")`。子选项 `vq2a8.eplb_options = {K, R_vq2, R_mx4, n_stage, tau_token, tau_slow, tau_revoke, revoke_hysteresis, ewma_lambda, w_lo, w_hi, replica_replan_every, improvement_eps}`(全部有默认值,未知键/越界值硬拒绝)。
+`MPEplbOptions` 派生位:`enabled = mode != "off"`、`dynamic = mode.startswith("dynamic")`、`uniform = mode.endswith("_uniform")`。子选项经 `MP_EPLB_OPTIONS_JSON` 传入 `{K, R_vq2, R_mx4, n_stage, tau_token, tau_slow, tau_revoke, revoke_hysteresis, ewma_lambda, w_lo, w_hi, replica_replan_every, improvement_eps}`(全部有默认值,未知键/越界值硬拒绝)。
 
-### 2.2 解析链(谁读开关、何时读)
+### 3.2 解析链(谁读开关、何时读)
+
+**当前开关走进程环境变量,不再走 `additional_config.vq2a8`**:op2 契约(`vq2a8_gs32_contract.py:10`)规定 `additional_config.vq2a8` 必须为空对象(打包算子自带 gs32 库,执行形态由 `enforce_eager`+`cudagraph_mode` 推导), ascend additional_config schema 也没有 mp-eplb 键——模式只能随进程环境传递(spawn 的 worker 从启动器继承)。
 
 ```
-run.sh / vllm serve
-  --additional_config '{"vq2a8": {"gs32_library":..., "gs32_binary":...,
-                                   "eplb": "dynamic", "eplb_options": {...}}}'
-        │
-        ▼  vllm_config.additional_config["vq2a8"]
-validate_vq2a8_config()                       # configs/vq2a8_config.py(未改动)
-  └─ validate_gs32_options()                  # format.py:optional 集合已放行 eplb/eplb_options
-        │  返回 dict(options)——含 eplb 键,原样下传
+run_pd_w2a8_eager_graph.sh
+  EPLB_MODE=dynamic EPLB_OPTIONS='{"K":8,...}'
+        │  仅注入 D 侧(卡4-7)worker 环境: MP_EPLB_MODE / MP_EPLB_OPTIONS_JSON
         ▼
-AscendGS32FusedMoEScheme.__init__(native_options=options)
-  └─ self.mp_eplb = get_mp_eplb_options(self.native_options)   # ★ 第一次解析(模块 config.py)
-        │
-        ├─▶ get_weight():                 if enabled → spare = replica_slots[qtype] // ep_size
-        │
-        └─▶ process_weights_after_loading():
-              GS32ExpertWeights(layer, local_spec, native_options, mp_eplb=self.mp_eplb)
-                  └─ self.eplb_enabled = self.mp_eplb.enabled    # ★ 运行时总闸(唯一判断点)
+NPUModelRunner.load_model() 末尾                       # worker/v2/model_runner.py:325-329
+  └─ create_mp_eplb_driver(self)                        # eplb_mp_driver.py:188
+       ├─ options = get_mp_eplb_options({"eplb": $MP_EPLB_MODE,
+       │                                    "eplb_options": $MP_EPLB_OPTIONS_JSON})
+       ├─ 非 (enabled and dynamic) → return None        # off/static 两类都不建 driver
+       ├─ 遍历 model.named_modules() 找 vq2a8_weights → layers{layer_idx: weights}
+       │   (ep_size/ep_rank 取自模块属性 vq2a8_ep_size / vq2a8_ep_rank)
+       ├─ 每层 _patch_load_accounting(weights)          # ★ 记账注入(链②)
+       ├─ MPRuntime(options, layers, ep_size, ep_rank,
+       │            quant_types, comm=None, plan_only=True)
+       │   └─ controller.bind_geometry(hidden, moe_intermediate)   # 字节核算
+       └─ return MpEplbDriver(runtime, ep_size, ep_rank)
 ```
 
-要点:**开关只解析两次**(scheme 一次、GS32 一次,后者由前者透传,保证同一对象);运行期所有分支只判断 `self.eplb_enabled` / `self.mp_eplb.*`,不再触碰配置字符串。
+要点:开关只解析一次(driver 创建时);运行期所有分支只判断 `options.*` / `plan_only`。**static 模式当前生产路径不驱动**(`create_mp_eplb_driver` 对非 dynamic 一律返回 None;`run_static_once()` 仅测试/手工调用)。
+
+### 3.3 每步驱动点
+
+```
+NPUModelRunner.execute_model() 返回前                   # model_runner.py:848-855
+  driver = getattr(self, "_mp_eplb_driver", None)
+  if driver is not None: driver.flush()                 # 每个 rank 每步无条件执行
+                                                        # (含 dummy/profile 步——见链③说明)
+```
 
 ---
 
-## 3. off 基线路径(默认,零行为差异)
+## 4. off 基线路径(默认,零行为差异)
 
-`mode="off"` 时 `enabled=False`,逐点对照:
+`MP_EPLB_MODE` 未设(默认 off)时:
 
 | 集成点 | off 行为 | 基线对照 |
 | --- | --- | --- |
-| `scheme.get_weight()` | `spare = replica_slots[qtype] // ep_size` 中 `replica_slots` 仍被读取但 **`get_weight` 内 spare 计算走 `if self.mp_eplb...`** —— off 时 spare=0,`torch.empty((len(ids)+0, ...))` | 与基线完全一致 |
-| `GS32ExpertWeights.__init__` | `moe_load=None`;设备索引分支条件 `execution=="full_graph" or self.eplb_enabled` 不新增触发;spare=0 → `expert_ids_tensor` 无尾槽、plan 组数不变 | 与基线完全一致 |
-| `GS32ExpertWeights.apply()` | 记账块被 `if self.eplb_enabled:` 整体包裹,不执行 | 与基线完全一致 |
-| `commit_*` 三个方法 | 新增方法,off 时无人调用(纯死代码) | 零开销 |
-| `MPEplbController` | **不会被实例化**(实例化由接线层按 `enabled` 决定;单测中显式构造) | 不存在 |
-
-单测 `TestGS32SwitchGating::test_off_keeps_baseline_attributes` 断言了前两条(moe_load 为 None、无 expert_ids_tensor);既有契约测试(`tests/ut/quantization/test_vq2a8_gs32_staged/layout/fixtures` 等 21 例)回归通过。
+| `create_mp_eplb_driver` | 直接 return None,`_mp_eplb_driver = None` | driver/worker 线程不存在 |
+| `_patch_load_accounting` | 不执行——每层无 `moe_load`,`apply` 未包装 | 逐比特同基线 |
+| `execute_model` 尾部 | `driver is None` 跳过 flush | 零开销 |
+| GS32ExpertWeights | 无任何 EPLB 属性(op2 重构后本就不含) | 逐比特同基线 |
+| bank 构建 | `build_full_ffn_bank(layer, layer_spec, *, swiglu_limit)`——**无 spare 参数**,bank 第 0 维=活跃专家数 | 与基线完全一致 |
+| `additional_config.vq2a8` | 契约强制为空(op2 对所有模式一致) | — |
 
 ---
 
-## 4. 生效路径详解(六条链)
+## 5. 生效路径详解(六条链)
 
-### 4.1 链①:静态资源预留(加载期,开关 on 即生效)
-
-```
-AscendGS32FusedMoEScheme.get_weight(num_experts, inter, hidden, dtype)   # methods/w2a8/vq2a8_gs32.py
-  ├─ self.placement = gs32_expert_placement(...)          # 基线:线性区间(未改动)
-  ├─ ★ spare = self.mp_eplb.replica_slots[quant_type] // placement.ep_size
-  ├─ result[name] = torch.empty((len(ids) + spare, *shape))   # bank 第 0 维 = 活跃 + 空槽
-  └─ parameter_experts/loaded_experts 仍按 len(ids) 记录(空槽不参与加载校验)
-```
-
-随后 `process_weights_after_loading()` 把 `mp_eplb` 透传,进入运行时构建:
+### 5.1 链①:driver 创建与记账注入(加载期,一次)
 
 ```
-GS32ExpertWeights.__init__(layer, layer_spec, options, mp_eplb=...)   # ops/fused_moe/vq2a8_gs32.py
-  ├─ self.mp_eplb / self.eplb_enabled
-  ├─ ★ self.moe_load = torch.zeros(num_experts, int64, device)        # 仅 enabled
-  └─ if execution == "full_graph" or eplb_enabled:                     # ★ 分支条件扩大
-       for bank in banks:
-         active = tensor(expert_ids); ★ spare>0 时 cat([-1]*spare)     # 空槽哨兵
-         bank["spare_slots"] = spare
-         bank["expert_ids_tensor"] = active(含尾槽 -1)
-         bank["logical_slots"][active_ids] = arange(len(active))       # 单值映射(活跃专家)
-         plan(groups = len(active_ids) + spare)                        # ★ 按容量预建(仅 full_graph)
+create_mp_eplb_driver(model_runner)                     # eplb_mp_driver.py
+  ├─ layers = {layer_idx: weights}                      # named_modules 找 vq2a8_weights
+  ├─ ★ for weights: _patch_load_accounting(weights)
+  │     weights.moe_load = torch.zeros(num_experts, int64, device)
+  │     counted_apply = 原 apply 之后追加:
+  │        counts = group_list.to(int64).clamp_min(0); type==0 时差分
+  │        weights.moe_load[:n].add_(counts)
+  │     # 计数是前向路径上的普通 torch 算子 → 随 decode 图捕获,回放时持续累加
+  └─ MPRuntime(..., plan_only=True) + bind_geometry
 ```
 
-设计依据:容量恒定 → 任何 move 不改变张量形状/组数 → plan 与 decode 图零重捕获(设计文档 D/I3);空槽 `-1` 哨兵的 counts=0 路径运行时已支持。
+`moe_load` 按**本地槽位**索引;慢环窗口按**全局逻辑专家 ID** 记账,转换在 runtime 层完成(链④)。量化类型映射 `_global_quant_types` 读 checkpoint `experts.json` 的 layer0 `w13_mxfp4` 列表;**w2 镜像 w13**(BankSlotTable 假设专家两投影同类型槽,真实混精权重不满足——plan_only 不迁移,仅影响成本估计)。
 
-### 4.2 链②:负载采集(每步 forward,单点)
-
-```
-GS32ExpertWeights.apply(hidden, group_list, group_list_type, swiglu_limit)
-  ├─(输入契约校验——基线代码)
-  ├─ ★ if self.eplb_enabled:                       # 唯一记账点,位于所有执行分支之前
-  │     counts = group_list.to(device, int64).clamp_min(0)
-  │     type==0 时差分(prefix → 计数)
-  │     self.moe_load[:n].add_(counts)
-  └─(serial/batched/fused/full_graph 各分支——基线代码,未改动)
-```
-
-`moe_load` 即设计文档 C.5 的"原始量"(槽位逻辑专家的 token 行数);类型加权时间份额(EWMA)由慢环侧消费时折算,不在热路径乘斜率。
-
-### 4.3 链③:慢环周期状态机(接线层驱动)
+### 5.2 链②:负载采集(每步 forward,注入的包装内)
 
 ```
-接线层(MRV1 forward 钩子,V1 由测试/上层显式驱动)
-  ├─ controller.on_step_begin()      # PHASE_MIGRATE 时:prepare_layer + issue(异步 P2P)
-  └─ controller.on_step_end()        # 步进计数;heat 满 → _run_planning;migrate 中 → commit_layer
-MPEplbController:
-  PHASE_HEAT    _heat_steps() 步内累计 record_step()(消费链②的 moe_load 口径)
+counted_apply(hidden, group_list, group_list_type, swiglu_limit)
+  ├─ result = 原始 apply(...)                           # 计算不变
+  └─ ★ counts = group_list 差分/直读 → moe_load.add_()   # 唯一新增,随图回放
+```
+
+`moe_load` 即设计文档 C.5 的"原始量"(槽位逻辑专家的 token 行数);类型加权时间份额(EWMA)由慢环消费时折算,不在热路径乘斜率。
+
+### 5.3 链③:逐步 flush(主线程,异步、不阻塞)
+
+```
+MpEplbDriver.flush()                                    # eplb_mp_driver.py:117
+  ├─ stacked = runtime.stacked_local_loads()
+  │     torch.stack(43 层 moe_load) + 全部 zero_()       # 两个异步 device 算子,
+  │                                                      # 提交在当前(decode)stream,
+  │                                                      # stream 序保证下次回放读到清零计数
+  ├─ event.record()                                      # stack 之后再记录
+  └─ worker.submit(stacked, event)                       # 交给后台线程,立即返回
+```
+
+主线程在 flush 内**不同步设备**——已知剩余开销即 stack+zero 这两个 device 算子在 decode stream 排队(~5.8ms/步,43 层),见 §9。flush 在每个 `execute_model` 调用执行(**含 dummy/profile 步**):同步时代 flush 内含 EP-group all_gather,DP rank 对 dummy_run 判定不一致会造成集合错位死锁,故改无条件;异步版已无集合操作但保留了该语义(顺带让 dummy 负载被 EWMA 窗口平滑)。
+
+### 5.4 链④:异步窗口构建(后台线程,私有 stream)
+
+```
+_AsyncFlushWorker._loop()                               # daemon 线程 "mp-eplb-async"
+  ├─ stream = torch.npu.Stream(device)                  # 懒建私有 stream
+  ├─ stream.wait_event(event)                           # 跨 stream 依赖:等 decode stream
+  │                                                      # 产出 stacked(只排序,不阻塞 CPU)
+  ├─ with torch.npu.stream(stream):
+  │     pinned.copy_(stacked, non_blocking=True)        # pinned staging buffer
+  ├─ stream.synchronize()                               # 只同步私有 stream
+  ├─ global_rows = pad_head + 本 rank 行 + pad_tail      # 零填充成全局形状(每 rank 只见
+  │                                                      # 本地行,其余为 0——无集合通信)
+  └─ runtime.feed_global_window(global_rows)
+        controller.record_step({expert: {layer: rows}}) # local→global 经 expert_slots
+        controller.on_step_begin(); on_step_end()
+```
+
+去集合化(各 rank 消费本地窗口)是同步时代 HCCL device_group all_gather error 4 → gloo cpu_group → 最终"彻底消除死锁面"的三步演化的终点;代价是 plan_only 下各 rank 的规划输入只有本 rank 负载真值。
+
+### 5.5 链⑤:慢环周期状态机(plan_only 门控)
+
+```
+MPEplbController(plan_only=True)
+  PHASE_HEAT    _heat_steps() 步累计窗口 → _run_planning()
   _run_planning():
-     loads/unit_costs ← _snapshot_inputs()             # cost_model.amortized_unit_cost
-     working = deepcopy(placement)                     # 试算副本
-     每 replica_replan_every 周期:
-        moves_a, replica_alloc, revoke_history = ReplicaAllocator.allocate(working, ...)
-     plan = TCSBPlanner.plan(working, ...)             # 试算并产出 MigrationPlan
-     moves 按 index % num_layers 分层                   # 逐层流水
-     PHASE_MIGRATE
-  每层:executor.prepare_layer(evict→swap→fill 排序) → comm.issue(P2POp 列表)
-       executor.commit_layer(wait → P1/P2 应用)         # 见链④
-  _finish_cycle():SplitTable.refresh_weights(EWMA 快照) → 清窗口 → PHASE_HEAT
-static 模式:run_static_once() = 同一套规划 + 立即逐层 commit(无周期)
+     逐层窗口 → loads/unit_costs → ReplicaAllocator(每 replica_replan_every 周期)
+              → TCSBPlanner.plan → moves 分层 → PHASE_MIGRATE
+     ★ 可观测日志(每 cycle):experts_active / total_rows / rank_loads /
+       top5_experts / moves / expected_cost
+  PHASE_MIGRATE(on_step_begin):
+     ★ plan_only → 直接 return(不 prepare/issue)
+  PHASE_MIGRATE(on_step_end):
+     ★ plan_only → 日志 "would migrate N move(s) across M layers" + _finish_cycle_plan_only()
+  _finish_cycle_plan_only():清窗口回 PHASE_HEAT,放置保持线性基线
+     (相同输入 → 各 rank 相同计划 → 将来切真实迁移时 rank 天然一致)
 ```
 
-### 4.4 链④:搬运与两阶段提交
+### 5.6 链⑥:真实迁移路径(已实现、被 plan_only 门住,未在生产流量上执行)
 
 ```
-MigrationExecutor(migrator.py)
-  prepare_layer(layer, moves, staging_capacity)      # MoveStage.WAITING→READY
-     排序 evict → swap → fill(字节先释放后占用,D5)
-     evict 无传输;swap/fill 生成 P2POp(描述:peer/expert/projection/field/staging_index)
-  issue(ops) → CommBackend.issue                     # READY→TRANSFERRING(生产:HCCL batch_isend_irecv)
-  commit_layer(layer)                                # →WAITING
-     comm.wait(全部 P2P 完成)
-     逐 move._apply():
-       P1(数据段):生产环境 staging→槽位 copy_;单测中直接落主机镜像
-       P2(提交段):placement.swap/fill/evict(主机镜像)
-                   split 表跟随(_split_add/_remove)
-                   device_index_writer 回调 → 生产环境调 GS32 commit_*(链⑤)
-       失败 → 该 move 计入 skipped(层粒度回滚:P1 逆拷贝,P2 不动)
+MigrationExecutor(migrator.py)                          # 两阶段提交,同 V1
+  prepare_layer:evict→swap→fill 排序,生成 P2POp(per-field 逻辑名)
+  HCCLCommBackend.issue(ops, layer, recv_ops)           # full_ffn_runtime.py:135
+     send:FullFFNBankSlicer.send_slices → 打包 bank 字节区间
+           (weight_offsets 变长切片 / row_scale 定长行 / table 定长槽)
+     recv:FullFFNStaging.slot(layer, staging_index) → dist.batch_isend_irecv
+  commit_layer:install(P1:staging→槽位 copy_) → placement 镜像 swap/fill/evict(P2)
+     → device_index_writer = MPRuntime._sync_device_indexes
+        (full_ffn_expert_ids / full_ffn_logical_slots 从主机镜像整体重建,
+         固定形状原地写值 → 已捕获 decode 图地址不变、内容生效)
 ```
 
-### 4.5 链⑤:设备索引 P2 提交钩子(GS32 侧,原地值刷新)
-
-```
-GS32ExpertWeights.commit_fill(qtype, slot, expert)     # 新增方法
-  两投影 bank 的 expert_ids_tensor[slot] = expert(-1 占用校验)
-  logical_slots[expert] = slot;resident_mask[expert] = True
-GS32ExpertWeights.commit_evict(qtype, slot, expert)
-  expert_ids_tensor[slot] = -1;logical_slots[expert] = -1;mask=False(权重字节保留)
-GS32ExpertWeights.commit_swap(qtype, slot, incoming)
-  返回被换出专家;双专家的 logical_slots/mask 同点翻转
-```
-
-全部为**固定形状原地写值** —— 已捕获 decode 图地址不变、内容生效(graph-stable,设计 D4)。
-
-### 4.6 链⑥:快环分流表(周期边界刷新,步级只读)
-
-```
-SplitTable.split_table.py
-  route[e]:副本 rank 列表(P2 提交时 add/remove_replica 维护)
-  refresh_weights(rank_time_shares):                 # 仅慢环 _finish_cycle 调用
-     inverses = 1/(L[r]+ε);raw = clip(v/mean, w_lo, w_hi)   # clip 为相对倍数
-     weight[e] = normalized(raw)
-  materialize():route/weight/cdf 三张固定形状张量(设备侧)
-  weighted_pick(cdf_row, route_row, seq_id, expert_id):
-     h = SplitMix64((seq<<32)^expert) / 2^53         # 纯函数,确定性
-     cdf 落点查区间 → 平局按 rank 序号破平
-```
-
-EWMA(`record_rank_share`)只作慢环输入,**绝不进入选择路径**(E1 认领唯一;单测断言改 EWMA 不改 pick)。
+> 该链的三个已知断点(真实迁移启用前必须补)见 §11:#2 resident_mask 缺失、#3 spare 容量内核 NaN、#5 w2 类型映射。
 
 ---
 
-## 5. uniform 变体(不考虑量化位宽)
+## 6. uniform 变体(不考虑量化位宽)
 
-同一管线、三处算法差异,全部由 `options.uniform` 门控:
+同一管线、三处算法差异,全部由 `options.uniform` 门控(controller 层,**不受 op2 重构影响**):
 
 | 环节 | typed(`static`/`dynamic`) | uniform(`*_uniform`) | 门控位置 |
 | --- | --- | --- | --- |
-| 代价表 | `CostTable.defaults()`(α_vq2=1/α_mx4=1.8 + launch) | `CostTable.uniform()`(每投影 0.5、launch 0 → **c_type≡1.0**,均衡=token 条数) | `controller.__init__` |
-| 冗余价值 | `value/bytes` 密度(VQ2 复制性价比 1.9×) | 纯 `value = load/(replicas+1)` | `ReplicaAllocator.allocate` 的 `if opts.uniform` 分支 |
-| 冗余预算 | R_vq2/R_mx4 两池分流(防一类占满) | **单池**(R_vq2+R_mx4 总量);某类型无空槽时跳过该专家不阻塞(`skipped` 集) | 同上 |
-| 字节核算 | `bind_geometry` 注入真实 bundle bytes,`B_r` 硬约束 | bytes≡1、预算=槽数 —— 字节约束退化为容量约束(I3 天然满足) | `controller.bind_geometry` |
+| 代价表 | `CostTable.defaults()`(α_vq2=1/α_mx4=1.8 + launch) | `CostTable.uniform()`(c_type≡1.0,均衡=token 条数) | `controller.__init__` |
+| 冗余价值 | `value/bytes` 密度(VQ2 复制性价比 1.9×) | 纯 `value = load/(replicas+1)` | `ReplicaAllocator.allocate` |
+| 冗余预算 | R_vq2/R_mx4 两池分流 | 单池(R_vq2+R_mx4 总量;某类型无空槽时跳过不阻塞) | 同上 |
+| 字节核算 | 真实 bundle bytes,`B_r` 硬约束 | bytes≡1 → 退化为容量约束 | `controller.bind_geometry` |
 
-**物理边界两模式一致**:bank 类型刚性(VQ2 副本只落 vq2 空槽)、swap 同类型、`logical_slots` 单值映射 —— 这是运行时正确性,与算法是否感知位宽无关。
-
----
-
-## 6. 端到端调用链图
-
-```
-                        ┌────────────── 加载期(开关 on)──────────────┐
-additional_config.vq2a8 ─▶ validate_gs32_options(放行 eplb 键)
-   ─▶ AscendGS32FusedMoEScheme.__init__ ─ get_mp_eplb_options ──▶ mp_eplb
-   ─▶ get_weight(★spare 尾槽) ─▶ weight_loader(基线)
-   ─▶ process_weights_after_loading ─▶ GS32ExpertWeights(mp_eplb=)
-        ─▶ ★moe_load / ★空槽 expert_ids_tensor(-1) / ★plan(groups=capacity)
-                        └───────────────────────────────────────────┘
-                        ┌────────────── 每步 forward ────────────────┐
-router/dispatcher(基线,未改) ─▶ GS32ExpertWeights.apply
-   ─▶ ★if eplb_enabled: moe_load.add_(counts)        # 链②,唯一热路径新增
-   ─▶ serial/batched/fused/full_graph 投影(基线)
-                        └───────────────────────────────────────────┘
-                        ┌────────────── 慢环周期(dynamic)────────────┐
-on_step_end(heat 满) ─▶ _run_planning
-   ├─ ReplicaAllocator.allocate(试算:evict 滞回 → typed 双池/uniform 单池 fill)
-   ├─ TCSBPlanner.plan(同类型 swap,统一增益)
-   └─ moves 分层 → 逐层 prepare_layer/issue/commit_layer
-        ├─ P1 数据段(staging→槽位;生产 HCCL,测试 InMemory)
-        ├─ P2 提交段:placement 镜像 + SplitTable.route + ★GS32.commit_fill/evict/swap
-        └─ _finish_cycle:SplitTable.refresh_weights(EWMA 快照 → weight/cdf)
-                        └───────────────────────────────────────────┘
-                        ┌────────────── 快环(步级,只读表)────────────┐
-weighted_pick(cdf, route, seq_id, e) ─▶ 副本 rank 认领(确定性、跨 rank 一致)
-                        └───────────────────────────────────────────┘
-static 模式:run_static_once() 一次性走"规划→逐层 commit→refresh_weights"
-```
+**物理边界两模式一致**:bank 类型刚性、swap 同类型、`logical_slots` 单值映射。
 
 ---
 
-## 7. 如何启用
+## 7. 端到端调用链图
 
-### 7.1 配置最小例
-
-```json
---additional_config '{
-  "vq2a8": {
-    "gs32_library": "<abs>/libvq2a8_gs32_stage.so",
-    "gs32_binary": "<abs>/mixed_w2w4_moe_ffn.o",
-    "gs32_execution": "fused",
-    "eplb": "dynamic",
-    "eplb_options": {"K": 8, "R_vq2": 16, "R_mx4": 8, "n_stage": 2,
-                      "w_lo": 0.2, "w_hi": 5.0, "ewma_lambda": 0.05}
-  }
-}'
+```
+                    ┌───────── 加载期(driver 创建,仅 dynamic 模式)─────────┐
+run_pd_w2a8_eager_graph.sh -- EPLB_MODE/EPLB_OPTIONS → D 侧 worker 环境变量
+   ─▶ NPUModelRunner.load_model 尾 ─ create_mp_eplb_driver
+        ─▶ ★_patch_load_accounting(每层 moe_load + 包装 apply)
+        ─▶ MPRuntime(plan_only=True) ─ controller.bind_geometry
+                    └──────────────────────────────────────────────┘
+                    ┌───────── 每步 forward(decode 图内)──────────────┐
+router/dispatcher(基线) ─▶ counted_apply
+   ─▶ 原始 GS32 投影(基线, identity routes)
+   ─▶ ★moe_load.add_(counts)                # 随图捕获/回放累加
+                    └──────────────────────────────────────────────┘
+                    ┌───────── 每步 execute_model 返回前(主线程)───────┐
+driver.flush() ─▶ ★stack(43 层)+zero(异步 device 算子) + event.record
+              ─▶ submit(staged, event) → 后台线程
+                    └──────────────────────────────────────────────┘
+                    ┌───────── 后台线程(私有 stream, plan_only)────────┐
+wait_event → pinned D2H(non_blocking) → global_rows(零填充)
+   ─▶ controller.record_step → on_step_begin/end
+   ─▶ heat 满:ReplicaAllocator + TCSBPlanner(逐 cycle 日志)
+   ─▶ migrate:plan_only → 只记 "would migrate" → 清窗口回 heat
+                    └──────────────────────────────────────────────┘
+  (真实迁移形态,当前被 plan_only 门住:
+   prepare_layer → HCCL batch_isend_irecv(bank 字节区间) → install(P1)
+   → placement 镜像 + ★_sync_device_indexes(P2) → SplitTable.refresh_weights)
 ```
 
-### 7.2 模式选择
+---
+
+## 8. 如何启用
+
+### 8.1 PD 分离服务(v6 启动器,当前标准形态)
+
+```bash
+tools/eplb/serve/run_pd_w2a8_eager_graph.sh            # 仓库内
+# 形态:P(卡0-3) eager :9001 + D(卡4-7) 图模式(B 桶自动推导) :9002,
+#       DP4×EP4, MooncakeHybrid + proxy 8000
+# 关键变量:MODEL_P/MODEL_D(默认同源)、QUANT=auto|fp8|vq2a8、
+#           EPLB_MODE=off|dynamic|dynamic_uniform、EPLB_OPTIONS='{"K":8,...}'
+#           EPLB_MIGRATE=1(+EPLB_MIGRATE_UNSAFE=1)=真实搬运 bring-up(见 §11 #1)
+# eplb 开关仅注入 D 侧:P 侧无 driver(逐比特基线)
+```
+
+注:op2 契约下 `additional_config.vq2a8` 必须为空;gs32 算子由打包产物自带;执行形态由 `enforce_eager`+`cudagraph_mode{FULL_DECODE_ONLY}` 推导。V1 文档的 `run.sh`+`MP_EPLB_MODE` 变量方式已被取代。
+
+### 8.2 性能采集工具链
+
+| 脚本 | 用途 |
+| --- | --- |
+| `tools/eplb/eval/run_eplb_perf_gsm8k.sh` | 三组(off/dynamic/dynamic_uniform)串行:PD 起 → smoke → aisbench perf(GSM8K) → 归档 |
+| `tools/eplb/eval/autopilot_perf_collect.sh` | 无人值守采集 |
+| `tools/eplb/eval/schedule_perf_collect.sh` | 定时调度 |
+
+### 8.3 模式选择
 
 | 场景 | 推荐 |
 | --- | --- |
-| 回归基线 / 灰度发布 | `off` |
-| 先验证规划收益(不在线搬运) | `static` |
-| 在线完整能力(类型感知) | `dynamic` |
-| 快速基线对比(不区分 VQ2/MXFP4) | `static_uniform` → `dynamic_uniform` |
-
-PD 分离/dp4ep4 的启动脚本见仓库根 `run.sh`(开关变量 `MP_EPLB_MODE`;其与 VQ2A8 校验的兼容性冲突已在脚本头标注,见第 9 节)。
-
-### 7.3 算子产物(开关 on 的前提)
-
-`gs32_library/gs32_binary` 按 `docs/vq2a8/vq2a8_gs32_runtime.md` 构建;`off` 模式不需要它们(但 `validate_gs32_options` 仍要求这两个路径存在 —— 与基线一致)。
+| 回归基线 / 灰度发布 | `off`(默认,零开销) |
+| 观察慢环行为/负载分布(不改放置) | `dynamic`(当前即 plan_only,逐 cycle 日志) |
+| 混精感知 vs 标准对照 | `dynamic` vs `dynamic_uniform` |
+| `static`/`static_uniform` | **当前生产路径不驱动**(仅测试/手工 `run_static_once()`) |
 
 ---
 
-## 8. 测试与验证
+## 9. 性能验证结论(v1–v4 四轮)
+
+### 9.1 数据产物与口径
+
+- 产物 `output/eplb-perf-1118-1500/`:7 组 × 300 请求(v1 三组 + v2 接线组 + v3 DSpark 三组),每组含 `gsm8k.csv/json`(客户端汇总)、`gsm8k_details.jsonl`(逐请求)、`db_data/*.db`(逐 token 时间戳,`numpy_store` blob 可完整还原时间线)。v4 仅 SUMMARY 汇总口径,原始明细未归档。
+- 口径:TPOT=(末 chunk−首 chunk)/(输出 token−1),由服务端时间戳还原(与 aisbench 客户端 TPOT 一致:off 30.49 vs 30.5 ms);ITL 取首 chunk 之后的纯 decode 间隙(剔除 TTFT 间隙);配对检验按题目 data_id 同题配对(n=300,排除题目难度混杂)。
+- 局限:torch profiler trace(v1–v3)未随编排归档;§9.4 的 flush 分段耗时来自接线期间的分段计时(SUMMARY.md 记录),端到端数字均由逐 token 时间线独立复算核验(复算脚本 `output/scripts/analysis/verify_perf_1118.py`)。
+- 负载:GSM8K 300 条 batch8、PD 分离(P 卡0-3 eager / D 卡4-7 full_graph B64)、DP4×EP4;D 侧三模式 off / dynamic / dynamic_uniform。
+
+### 9.2 四轮总览
+
+| 轮 | driver 形态 | 关键数字 | 结论 |
+| --- | --- | --- | --- |
+| v1 | **未接线**(配置注入但周期不跑) | 三组 TPOT/吞吐差异 <2%,配对 p>0.12 | MP-EPLB 未被驱动,三组字节级等价 |
+| v2 | plan_only 同步 flush(主线程 .cpu()) | 配对 ΔTPOT **+6.18ms(+20.3%)** t=12.4;ITL p90 29→55ms、100–300ms 停顿 ×10.6(p50 几乎不动) | 开销呈**突发型停顿**而非均匀变慢;根因=D2H 同步等 stream 排空 |
+| v3 | 同步 flush × DSpark 投机 | flush 恒定 +6.6~7.5ms(相对 +14~16%);DSpark 本身 TPOT +52%——token/chunk 1.076→1.129,有效接受仅 ~5% | flush 开销与步长无关(纯固定开销);draft 接受率是投机负收益主因 |
+| v4 | **异步 driver**(本文档所述形态)+ op2 链 | TPOT 45.6→51.4ms(+12.7%),残余 ~5.8ms/步 | python/D2H 阻塞已消除;残余=主线程每步提交的 43 层 stack+zero device 算子在 decode stream 排队 |
+
+### 9.3 v1(未接线):三组统计等价
+
+详细结果(GSM8K 300 条 batch8,客户端口径,源自各组 `gsm8k.json`):
+
+| 指标 | eplb=off | eplb=dynamic | eplb=dynamic_uniform |
+| --- | --- | --- | --- |
+| Benchmark Duration | 262.9 s | 260.8 s | 261.7 s |
+| Request Throughput | 1.1413 req/s | 1.1501 req/s | 1.1462 req/s |
+| Output Token Throughput | 242.62 tok/s | 247.25 tok/s | 241.18 tok/s |
+| Total Token Throughput | 403.91 tok/s | 409.78 tok/s | 403.15 tok/s |
+| TTFT avg | 351.8 ms | 347.7 ms | 347.0 ms |
+| TPOT avg | 30.5 ms | 29.8 ms | 30.8 ms |
+| E2EL avg / P99 | 6764.5 / 16773.1 ms | 6709.6 / 16080.7 ms | 6761.8 / 16819.4 ms |
+| Total Generated Tokens | 63776 | 64492 | 63126 |
+| Failed Requests | 0 / 300 | 0 / 300 | 0 / 300 |
+
+配对检验(按题目 data_id 同题配对,排除 token 数漂移与题目难度混杂):
+
+| 配对(相对 off) | ΔTPOT | t | p(双侧) |
+| --- | --- | --- | --- |
+| dynamic | −0.72ms(−2.4%) | −1.57 | 0.117(不显著) |
+| dynamic_uniform | +0.27ms(+0.9%) | +0.73 | 0.466(不显著) |
+
+30s 分桶吞吐全程 8 桶三组交叉领先、无时间趋势——配置注入只是"字面存在",周期调度未被 model runner 驱动。
+
+### 9.4 v2(plan_only 接线):开销形态是突发停顿,不是均匀变慢
+
+详细结果(off 与 dynamic 未接线两组为同日基线,接线组 `eplb_dynamic_plan_only_wired`):
+
+| 指标 | eplb=off | dynamic(未接线) | dynamic(plan_only 接线) |
+| --- | --- | --- | --- |
+| Benchmark Duration | 262.9 s | 260.8 s | 309.7 s(+18%) |
+| Request Throughput | 1.1413 req/s | 1.1501 req/s | 0.9687 req/s(−15%) |
+| Output Token Throughput | 242.62 tok/s | 247.25 tok/s | 206.14 tok/s(−16.6%) |
+| Total Token Throughput | 403.91 tok/s | 409.78 tok/s | 343.03 tok/s |
+| TTFT avg | 351.8 ms | 347.7 ms | 356.3 ms(+1.3%) |
+| TPOT avg | 30.5 ms | 29.8 ms | 36.7 ms(+23%) |
+| E2EL avg / P99 | 6764.5 / 16773.1 ms | 6709.6 / 16080.7 ms | 8081.0 / 20271.8 ms |
+| mp-eplb cycle | — | — | 808(4 rank × ~202) |
+| Failed Requests | 0 / 300 | 0 / 300 | 0 / 300 |
+
+均摊口径 +6.18ms(+20.3%,t=12.4,p<1e-28),但逐 token ITL 谱高度右偏:
+
+| 指标 | off | dynamic(接线) | 变化 |
+| --- | --- | --- | --- |
+| ITL p50 | 26.0 ms | 27.4 ms | 几乎不动 |
+| ITL p90 | 29.3 ms | 55.2 ms | **×1.9** |
+| ITL p95 | 52.0 ms | 90.0 ms | ×1.7 |
+| ITL p99 | 56.0 ms | 176.8 ms | **×3.2** |
+| 100–300ms 停顿次数 | 177 | 1881 | **×10.6**(净增 ~1700 次) |
+| 300ms–1s / >1s 停顿 | 223 / 96 | 220 / 102 | 不变 |
+
+**flush 各阶段耗时**(同步实现,每个 decode 步都跑;SUMMARY.md 接线期间分段计时):
+
+| # | 阶段 | 内容 | 耗时 |
+| --- | --- | --- | --- |
+| 1 | `stacked_local_loads()` | 43 层 torch.stack + 43× zero_() | ~0.1 ms |
+| 2 | `stacked.cpu()` | D2H 同步,等 NPU stream 排空 | **~2–4 ms(最大头)** |
+| 3 | global_rows 构建 | 43×256 python list 切片拼接 | ~0.5 ms |
+| 4 | `record_step` ×43 层 | python dict 循环(256 专家/层) | ~1–2 ms |
+| 5 | `controller.on_step_end` | 状态机 + 每 43 步一次 planning | 摊销 ~0.2 ms |
+
+分段合计 ~6.9ms/步,与配对实测 ΔTPOT +6.18ms 两种独立口径互证。#2 的 `.cpu()` 在 full_graph decode 下等当步 graph replay 排空,时长随积压浮动——这正是停顿呈 100–300ms 突发而非均匀 +7ms 的根因;>300ms 停顿数与基线持平,说明它不制造新的大 stall,只是把 decode 流水打断。planning 非主因:~5ms/cycle × ~202 cycle/rank(共 808,4 rank)≈ 1s/rank,占压测时长(309.7s)<1%。
+
+### 9.5 v3(DSpark 投机):flush 开销与步长无关,投机本身负收益
+
+详细结果(DSpark 5 draft tokens,非投机 off 为 v1 同日基线):
+
+| 指标 | 非投机 off | DSpark off | DSpark dynamic | DSpark uniform |
+| --- | --- | --- | --- | --- |
+| Benchmark Duration | 262.9 s | 391.2 s | 455.0 s | 457.6 s |
+| Request Throughput | 1.1413 req/s | 0.7668 req/s | 0.6594 req/s | 0.6555 req/s |
+| Output Token Throughput | 242.62 tok/s | 160.04 tok/s | 141.58 tok/s | 139.36 tok/s |
+| TTFT avg | 351.8 ms | 402.2 ms | 433.8 ms | 414.5 ms |
+| TPOT avg | 30.5 ms | 46.4 ms | 53.0 ms | 53.9 ms |
+| E2EL avg / P99 | 6764.5 / 16773.1 ms | 10065.9 / 24844.3 ms | 11714.1 / 28574.3 ms | 11755.8 / 29297.2 ms |
+| mp-eplb cycle | — | — | 745 | ~700 |
+| Failed Requests | 0 / 300 | 0 / 300 | 0 / 300 | 0 / 300 |
+
+配对检验(相对 DSpark off):
+
+| 配对 | ΔTPOT | t |
+| --- | --- | --- |
+| DS-dynamic | +6.57ms(+14.1%) | 21.9 |
+| DS-dynamic_uniform | +7.53ms(+16.2%) | 22.4 |
+
+- **flush 绝对值恒定**(6.6~7.5ms,与非投机 +6.18ms 同量级)→ 纯 python/同步固定开销,与模型计算步长无关。ITL 同样突发形态:p50 46.3→47.9ms 不动,p90 48.3→96.6ms(×2.0),100–300ms 停顿 89→4671(×52,基数低因投机步长更长、天然吸收抖动)。
+- **DSpark 本身负收益**:DS-off vs 非投机 off 配对 TPOT 30.5→46.4ms(+52.3%,t=42.9),吞吐 −34%。token/chunk 1.076→1.129(非投机组 1.076 为 SSE 本底合并率)——每步平均仅多产出 ~0.05 个 token,5 draft 的有效接受 ≈1%;draft 与 vq2a8 noperm-export target 分布不匹配是首要嫌疑。
+- slow ring 投机下照常运转(745/~700 cycle),三组 0 失败。
+
+### 9.6 v4(op2 链 + 异步 driver):python/D2H 阻塞已消除,残余 stream 排队
+
+异步管线把 flush 拆成两段(`eplb_mp_driver.py`):主线程每步只提交 **43 层 stack+zero(每层 2 个 device op)+ 1 个 event record**;daemon 线程(`mp-eplb-async`)在私有 NPU stream 上 `wait_event` → pinned `non_blocking` D2H → 窗口构建+`record_step` → planning——后四段全部移出 decode 关键路径。
+
+详细结果(仅 SUMMARY 汇总口径,明细未归档;口径:8K 输入 × 16 并发、定长 512 输出 ignore_eos、DSpark 5 draft、图桶 [6..96],与非投机 v1–v3 不可横向比):
+
+| 指标 | off | dynamic | dynamic_uniform |
+| --- | --- | --- | --- |
+| wall | 55.4 s | 61.0 s | 62.9 s |
+| TPOT | 45.6 ms/tok | 51.4(+12.7%) | 51.7(+13.4%) |
+| TTFT p50 | 3.3 s | 3.3 s | 5.3 s |
+| E2E p50 | 26.5 s | 29.2 s | 31.9 s |
+| 定长输出吞吐(512×16/wall) | 147.9 tok/s | 146.5 | 130.4 |
+| mp-eplb cycle | — | 104 | 96 |
+
+**慢环各阶段耗时对照**(v2 同步 vs v4 异步):
+
+| 慢环阶段 | v2 同步 flush(主线程) | v4 异步 driver |
+| --- | --- | --- |
+| 记账 stack+zero(43 层) | 主 stream,~0.1 ms | 主 stream 提交,排队 **~5.8ms/步(残余主源)** |
+| D2H 传输 | `.cpu()` 同步 2–4ms(突发停顿根因) | 私有 stream pinned buffer,0 阻塞 |
+| 窗口构建 + record_step | 主线程 ~1.5–2.5ms python | 后台线程,0 阻塞 |
+| planning(每 43 步) | 主线程 ~5ms/cycle(摊销 ~0.2ms/步) | 后台线程,0 阻塞 |
+| 端到端实测 | +6.18~6.9ms/步(+20~23%) | +5.8ms/步(+12.7%) |
+
+TPOT 45.6→51.4ms,104 cycle 正常运行 0 失败;残余 ~5.8ms 归因主线程提交的 stack+zero 在 decode stream 排队(间歇性抢占 stream,与 v2/v3 突发形态同源)。
+
+### 9.7 负载上限、结论与生产化路径
+
+负载侧上限:gsm8k batch8 下热点专家 rows/平均仅 **1.15×**,planner 每 cycle 8–28 个 moves——**负载天然均匀,EPLB 在此负载下无收益空间**(dynamic vs dynamic_uniform 全程无差也印证)。要验证 EPLB 增益需换领域集中/大 batch 热点负载。
+
+- 算法收益 = 0 由负载上限锁死(与实现无关);dynamic vs uniform 各轮配对均无差(flush 路径相同,仅 planner cost table 不同)。
+- 当前唯一可测的 EPLB 影响是"开着的代价":未接线零代价;接线后 +5.8~7.5ms/步(相对 +12.7~20.3%),形态为 p90/p99 抬升的突发停顿;异步化后残余 ~5.8ms stream 排队。
+- 数据质量:各组输出 token 数有 ±1% 自然漂移(63126–64492),跨组比较以 TPOT/配对口径为准,Duration/吞吐仅作参考。
+
+生产化路径(数据支持):降频 flush(窗口边界才传,÷43)+ stack/zero 移出主 stream(独立 stream 提交+事件对齐)+ 向量化窗口构建 → 开销可从 ~6ms/步降到 <0.5ms/步(<1%),此后 dynamic 与 off 的差距只剩 planner 决策质量本身。该路线已被 DeepInfer 生产实现验证(计数驻留 device、每步仅窗口写入+清零、边界一次 all_reduce、向量化 planner、inplace shuffle),逐项对照与可移植点见《[DeepInfer_EPLB算法设计分析](DeepInfer_EPLB算法设计分析.md)》。
+
+**降频 flush 已实施(2026-11-23,ring 形态,`MP_EPLB_FLUSH=ring` 默认)**:计数改为单个常驻 device 共享张量 `[43 层, 本地专家]`(各层持行视图,in-graph `add_` 不变),每步仅提交 **2 个异步 device op**(`window[i].copy_(counters)` + `counters.zero_()`,DeepInfer `step()` 同构);D2H 只在 heat 窗口边界(每 43 步)发生,双窗口缓冲防跨 stream 竞争(在途未完则丢弃该窗口并告警,绝不阻塞 decode);边界后由后台线程逐行重放 43 个 `record_step`——launches/窗口语义与逐步形态逐位等价(CPU 测试 `test_ring_feeding_equals_legacy_per_step_feeding` 验证)。回退开关 `MP_EPLB_FLUSH=per_step` 恢复 v4 形态。**预期消掉 v4 残余 ~5.8ms/步的 stack 排队(86 op→2 op),待真机重新标定 §9.6 的数字。**
+
+---
+
+## 10. 测试与验证
 
 ```bash
-# 本仓 CPU 单测(45 例;系统 python 3.11.6 + 借用 site-packages 的运行方式):
+# 本仓 CPU 单测(63 用例):
 PYTHONPATH=/usr/local/python3.11.10/lib/python3.11/site-packages \
   /usr/bin/python3 -m pytest tests/eplb_mp -q
 
 # 既有 VQ2A8 契约回归(off 不破坏基线):
 PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_*.py -q
+# 注:stage_cross/stage_native 需编译产物 ABI、ep_weights 有 2 例受早前未提交
+# E8M0/U8 改动影响——均为存量状态,与 eplb_mp 无关
 ```
 
-覆盖矩阵:开关解析(5 模式/非法拒绝/未知键/w_lo≥w_hi)、代价恒等式(`load·c_type = αΣ·tokens+βΣ·launches`)与 1.9× 字节比、放置镜像(容量/空槽/三类变更/设备索引)、ReplicaAllocator(最热优先/类型分流/C6/滞回/主副本保护/uniform 单池纯价值)、TCSB(同型交换/K 预算/EP=1 退化)、SplitTable(确定性/比例 ±5%/clip 相对倍数/EWMA 不进选择)、提交协议(顺序/层互斥/split 跟随)、GS32 门控(off 零属性、on 记账+容量、apply 仅 on 记账、commit 钩子刷新)。
+覆盖矩阵:开关解析(5 模式/非法拒绝/未知键/w_lo≥w_hi)、代价恒等式与 1.9× 字节比、放置镜像、ReplicaAllocator(typed 双池/uniform 单池/滞回/主副本保护)、TCSB(同型交换/K 预算/EP=1 退化)、SplitTable(确定性/clip/EWMA 不进选择)、提交协议、GS32 门控(**已重写为 full-FFN bank 形态**,含 plan_only cycle)、迁移开关矩阵(PLAN_ONLY 默认/UNSAFE 缺失拒绝/确认放行)、staging 容量整 move 跳过、install 延迟 drain(每步一层)、**ring 计数窗口**(索引/边界/双缓冲、共享行视图记账、边界重放与逐步喂入逐位等价、worker 占用时丢弃降级)、**P1 install 端到端**(FILL 双投影落位/SWAP 回源槽)、**layout 字节几何与 build_full_ffn_bank 实际打包逐槽对账**、controller 迁移可观测计数、worker 线程 CPU 生命周期。
+
+真机验证:PD 分离 DP4×EP4 下 32/32 对话 + 300/300 压测(v2)、DSpark 下 300/300(v3)、op2 链 8K 输入×16 并发(v4),全部 0 失败;slow ring 真实运行 808/745/104 cycle(v2/v3/v4)。ring flush/真实迁移/迁移流掩盖的**真机 bring-up 尚未执行**(2026-11-24 首次尝试因 8 卡被其他容器占用未起服)。
 
 ---
 
-## 9. 已知边界与接线 TODO
+## 11. 已知边界与接线 TODO
 
-| # | 项 | 状态 |
-| --- | --- | --- |
-| 1 | 多 rank 真实 HCCL P2P(`CommBackend` 生产实现) | 接口就绪,`InMemoryCommBackend` 仅供测试 |
-| 2 | dispatcher 非线性 `expert_map` 构造(设计 2.6-3) | `BankSlotTable.device_index()` 已产出三表,dispatcher 侧接线待做 |
-| 3 | MRV1 `forward_before/forward_end` 钩子注册(设计 2.6-4/5) | `controller.on_step_begin/end` 接口就绪,挂载点待接 |
-| 4 | 快环 `SplitTable` 查表插入 routed_experts 路由后(设计 2.6-4) | 算法与单测完成,管线插入待接 |
-| 5 | PD 分离 / DP>1 形态 | `validate_vq2a8_config` 当前拒绝(`run.sh` 头部标注需放开的校验位置);运行时验证未做 |
-| 6 | hash 层 | 按 C5 排除,白名单过滤在接线层实现 |
+| # | 项 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| 1 | `plan_only` → 真实迁移切换 | **门已放开(2026-11-23,外部可配)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)切真实搬运;因路由链(#5)与零计数组(#3)未接线,须再加 `MP_EPLB_MIGRATE_UNSAFE=1` 显式确认才生效(启动日志声明"输出会错,仅供 P1 传输/P2 索引机制 bring-up")。driver 侧已接通:HCCL backend 构造、staging 懒绑定、`FullFFNBankLayout` 按生产 bank 实际 schema 推导字节几何(op2 后 bank 无 weight_offsets/geometry 键,旧 slicer 已重写)。**流间掩盖已实现(2026-11-23)**:P2P 传输跑在 backend 专属 migration stream(发送只读 bank,与图回放读读安全,全程与 decode 重叠);install/P2 索引写不再在后台线程默认流执行,而是延迟队列,由 driver `flush()` 在 **decode 流的步间隙**逐层 drain(`drain_device_commits(max_layers=1)`,每步一层摊销),配双事件握手(decode 等 transfer-done 才 install,migration 流等 install-done 才发下一周期)——bank 写与图回放的竞争由流序消除 | 正式可用前仍需 #3/#5/#6 |
+| 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
+| 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
+| 4 | w2 类型映射 | `_global_quant_types` 将 w2 强制镜像 w13(BankSlotTable 两投影同类型假设,真实混精权重 w13/w2 mxfp4 集合不同) | 仅影响 plan_only 成本估计;真实迁移前需 per-projection 类型表 |
+| 5 | dispatcher 非线性 `expert_map` 构造(设计 2.6-3) | `BankSlotTable.device_index()` 已产出三表,dispatcher 侧接线待做 | 与上游 EPLB 的 expert_map 通路合流 |
+| 6 | 快环 `SplitTable` 查表插入 routed_experts 路由后 | 算法与单测完成,管线插入待接 | 依赖 #1/#5 |
+| 7 | EP dispatch 路径 validity 失败 | `npu_moe_distribute_dispatch_v2` 路径 43/43 失败(identity 路由直测 PASS;e5e295a1b 已知未解,根因锁定 dispatch 输出) | 影响 dispatch 形态,all2all 形态不受阻 |
+| 8 | model_runner.py:850 注释过时 | flush 注释仍称"含 EP-group all_gather"——异步 driver 已无集合操作 | 文案清理(行为正确) |
+| 9 | static 模式生产驱动 | `create_mp_eplb_driver` 对 static 返回 None | 需要时在 driver 加 load-time `run_static_once()` 分支 |
+| 10 | E8M0/U8 别名(vq2a8_config + format) | **未提交** | 老 attn 对齐导出的加载兼容;与 E8M0 标注问题同源 |
+| 11 | hash 层 | 按 C5 排除,白名单过滤在接线层实现 | 不变 |
+| 12 | perf 产物归档缺口 | v1–v3 的 torch profiler trace、**D 侧 serve 日志(含逐 cycle 负载观测)**均未随编排归档;v4 仅 SUMMARY 汇总,逐请求明细未留存。§9 的 1.15× 热点 / 8–28 moves 只有汇总结论,per-cycle 负载序列(top5_experts/rank_loads 时间演化)不可复原 | 复现需重跑;两条链路均已补齐(2026-11-23,未实测):①日志落档——`run_eplb_perf_gsm8k.sh` 归档 proxy 快照 + `mp_eplb_cycles.log` 逐 cycle 提取 + `mp_eplb_load_summary.txt` 汇总 + 缺失守门;②profiling——serve 脚本新增 `PROF_DIR_P/PROF_DIR_D/PROF_WITH_STACK` 可选插槽(注入 `--profiler-config`,不设零开销),perf 编排 `EPLB_PERF_PROF=1` 外部开启(压测窗口 start/stop + trace 落 `profiling/{P,D}` + 空守门) |
 
-V1 已交付并验证的是**算法层全部逻辑 + 开关受控的 GS32 资源预留/记账/提交钩子**;第 1-4 项接线完成后即可在多卡服务环境端到端运行。
+**当前已交付并真机验证**:算法层全部逻辑 + 异步 plan-only 慢环(记账→flush→异步窗口→规划→可观测日志)在生产 PD 流量上稳定运行;真实迁移的门已放开(#1,bring-up 形态,`EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1`),P1 传输/install/P2 索引链路已按生产 bank schema 接通但**未上真机**——首次启用先用 32 对话 smoke 验证不崩,再核对迁移后 `[mp-eplb] plan-only`→`LayerCommitResult` 日志;#3/#5/#6 完成前输出不保证正确。
+
+另注:异步 worker 的 local→global 负载翻译按线性基线位置补零(`eplb_mp_driver.py` `pad_head/pad_tail`),真实迁移发生放置偏移后需改为按存活放置镜像翻译(随 #5 一起改)。

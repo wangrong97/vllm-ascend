@@ -6,9 +6,16 @@
 # 权重两侧同 W2A8; MooncakeHybrid PD + 双超时 + block32; proxy 8000 可选
 # 用法: bash run_pd_w2a8_eager_graph.sh [--with-proxy]
 #   EPLB_MODE=off|static|dynamic|...  D 侧混精 eplb 注入(默认 off)
+#   EPLB_MIGRATE=1  D 侧真实权重搬运(MP_EPLB_PLAN_ONLY=0)。⚠ bring-up 专用:
+#                    路由链未接线(#5/#3)前输出会错,须同时设 EPLB_MIGRATE_UNSAFE=1
+#                    才会生效;默认关(plan_only,只规划不搬)。
 #   QUANT=auto|fp8|vq2a8  量化方式(auto=按 MODEL_P 的 config.json 识别;
 #                          fp8 时不注入 --quantization/vq2a8 配置, 供 FP8 基线)
 #   KV_BYTES/MAX_LEN/MEM_UTIL  资源旋钮(默认与历史行为一致; FP8 权重大可下调防 OOM)
+#   PROF_DIR_P / PROF_DIR_D  profiling 插槽(可选, 外部可配): 设置即在对应侧注入
+#                          --profiler-config, 暴露 /start_profile /stop_profile API,
+#                          trace 落指定目录(须绝对路径); 不设=完全原样(零开销)。
+#                          旋钮 PROF_WITH_STACK=true|false(默认 false, python 栈开销大)
 set -uo pipefail
 
 # /dev/shm 守门
@@ -38,6 +45,7 @@ fi
 # ---- 资源旋钮(默认=历史值) ----
 KV_BYTES=${KV_BYTES:-17179869184}
 MAX_LEN=${MAX_LEN:-135000}
+MAX_SEQS=${MAX_SEQS:-64}
 MEM_UTIL=${MEM_UTIL:-0.9}
 
 # ---- 前置检查: ABI v4 full_ffn 产物(不支持复用 v3; 仅 vq2a8 需要) ----
@@ -55,6 +63,11 @@ for M in "$MODEL_P" "$MODEL_D"; do
 done
 
 export OMP_PROC_BIND=false OMP_NUM_THREADS=10
+# 编译缓存全走 NFS(根分区满时起服写缓存失败; 见 2026-11-20 夜间失败主因)
+export VLLM_CACHE_ROOT=/mnt/share/w00608002/.cache/vllm
+export XDG_CACHE_HOME=/mnt/share/w00608002/.cache
+export TRITON_CACHE_DIR=/mnt/share/w00608002/.cache/triton
+mkdir -p "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" 2>/dev/null || true
 export VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-1800}  # 大权重 NFS 加载 600s 默认不够(E4 教训)
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE=1024
@@ -75,7 +88,12 @@ SPEC_P=(); SPEC_D=()
 D_COMPILATION='{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
 if [[ "$SPEC_TOKENS" == "dspark" ]]; then
   SPEC_D=(--speculative-config '{"method": "dspark", "num_speculative_tokens": 5, "enforce_eager": true, "model": "'"$DSPARK_MODEL"'"}')
-  D_COMPILATION='{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24, 48, 96, 144, 192, 240, 288, 336, 384], "max_cudagraph_capture_size": 384}'
+  # 图桶按 MAX_SEQS 收缩(桶顶 = MAX_SEQS*6 行; 小 MAX_SEQS 省图 activation)
+  if [[ "$MAX_SEQS" -le 16 ]]; then
+    D_COMPILATION='{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24, 48, 96], "max_cudagraph_capture_size": 96}'
+  else
+    D_COMPILATION='{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24, 48, 96, 144, 192, 240, 288, 336, 384], "max_cudagraph_capture_size": 384}'
+  fi
 elif [[ -n "$SPEC_TOKENS" ]]; then
   SPEC_P=(--speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp"}')
   SPEC_D=(--speculative-config '{"num_speculative_tokens": '"$SPEC_TOKENS"', "method": "deepseek_mtp"}')
@@ -86,7 +104,7 @@ COMMON=(
   --tensor-parallel-size 1 --data-parallel-size 4 --data-parallel-size-local 4 --data-parallel-backend mp
   --pipeline-parallel-size 1 --distributed-executor-backend mp
   --served-model-name dsv --gpu-memory-utilization "$MEM_UTIL" --block-size 32
-  --max-model-len "$MAX_LEN" --max-num-batched-tokens 8192 --max-num-seqs 64
+  --max-model-len "$MAX_LEN" --max-num-batched-tokens 8192 --max-num-seqs "$MAX_SEQS"
   --kv-cache-memory-bytes "$KV_BYTES" --seed 0
   --no-async-scheduling --no-enable-prefix-caching --enable-chunked-prefill
   --api-server-count 1 --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4
@@ -102,12 +120,26 @@ QUANT_ARGS=()                                   # fp8: 不传 --quantization(con
 # eplb 开关经环境变量传给 D 侧 worker(driver 读 MP_EPLB_MODE/MP_EPLB_OPTIONS_JSON)
 D_EPLB_ENV=()
 [[ "$EPLB_MODE" != "off" ]] && D_EPLB_ENV=(MP_EPLB_MODE="$EPLB_MODE" MP_EPLB_OPTIONS_JSON="$EPLB_OPTIONS")
+# EPLB_MIGRATE=1 → 真实搬运(plan_only=0); 透传 EPLB_MIGRATE_UNSAFE(break-in 逃生阀)
+if [[ "${EPLB_MIGRATE:-0}" == "1" ]]; then
+  D_EPLB_ENV+=("MP_EPLB_PLAN_ONLY=0")
+  [[ -n "${EPLB_MIGRATE_UNSAFE:-}" ]] && D_EPLB_ENV+=("MP_EPLB_MIGRATE_UNSAFE=$EPLB_MIGRATE_UNSAFE")
+fi
+
+# profiling 插槽(可选, 外部可配): PROF_DIR_P/PROF_DIR_D 设了才注入 --profiler-config
+# (vllm 0.30 ProfilerConfig: profiler/torch_profiler_dir/torch_profiler_with_stack;
+#  profile API 在各自 vllm 主端口 9001/9002 上, 须带本配置才暴露——11-09 教训)
+PROF_WITH_STACK=${PROF_WITH_STACK:-false}
+PC_P=(); [[ -n "${PROF_DIR_P:-}" ]] && PC_P=(--profiler-config "{\"profiler\": \"torch\", \"torch_profiler_dir\": \"$PROF_DIR_P\", \"torch_profiler_with_stack\": $PROF_WITH_STACK}")
+PC_D=(); [[ -n "${PROF_DIR_D:-}" ]] && PC_D=(--profiler-config "{\"profiler\": \"torch\", \"torch_profiler_dir\": \"$PROF_DIR_D\", \"torch_profiler_with_stack\": $PROF_WITH_STACK}")
+[[ -n "${PROF_DIR_P:-}" ]] && mkdir -p "$PROF_DIR_P" 2>/dev/null || true
+[[ -n "${PROF_DIR_D:-}" ]] && mkdir -p "$PROF_DIR_D" 2>/dev/null || true
 
 # ---- P: eager prefill(卡0-3, :9001, producer) ----
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 HCCL_NPU_SOCKET_PORT_RANGE=20000-22499 \
   python -u -m vllm.entrypoints.cli.main serve "$MODEL_P" "${COMMON[@]}" "${QUANT_ARGS[@]}" \
   --enforce-eager \
-  --data-parallel-rpc-port 29550 --host 127.0.0.1 --port 9001 "${SPEC_P[@]}" \
+  --data-parallel-rpc-port 29550 --host 127.0.0.1 --port 9001 "${SPEC_P[@]}" "${PC_P[@]}" \
   --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false, "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
   --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_producer", "kv_port": "20001", "engine_id": "0", "kv_connector_extra_config": {"prefill": {"dp_size": 4, "tp_size": 1}, "decode": {"dp_size": 4, "tp_size": 1}}}' &
 P_PID=$!
@@ -118,7 +150,7 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 HCCL_NPU_SOCKET_PORT_RANGE=22500-25000 \
   env "${D_EPLB_ENV[@]}" \
   python -u -m vllm.entrypoints.cli.main serve "$MODEL_D" "${COMMON[@]}" "${QUANT_ARGS[@]}" \
   --compilation-config "$D_COMPILATION" \
-  --data-parallel-rpc-port 29551 --host 127.0.0.1 --port 9002 "${SPEC_D[@]}" \
+  --data-parallel-rpc-port 29551 --host 127.0.0.1 --port 9002 "${SPEC_D[@]}" "${PC_D[@]}" \
   --additional-config '{"enable_flashcomm1": false, "mix_placement": false, "multistream_dsv4_dsa_overlap": false, "ascend_compilation_config": {"enable_npugraph_ex": false}}' \
   --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer", "kv_port": "20002", "engine_id": "1", "kv_connector_extra_config": {"prefill": {"dp_size": 4, "tp_size": 1}, "decode": {"dp_size": 4, "tp_size": 1}}}' &
 D_PID=$!

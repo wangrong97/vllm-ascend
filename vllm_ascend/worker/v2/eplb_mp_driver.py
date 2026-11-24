@@ -44,9 +44,17 @@ from vllm.logger import logger
 class _AsyncFlushWorker:
     """Daemon thread that owns the controller and a dedicated NPU stream.
 
-    Main thread: enqueue staged window tensors (already ordered on the decode
-    stream via an event). Worker: wait for the event on the private stream,
-    D2H into a pinned buffer, build the python window, advance the slow ring.
+    Accepts two submission kinds:
+
+    - ``step``: one staged ``[layers, local]`` counter tensor (legacy
+      per-step flush) — D2H and slow-ring advance happen per step.
+    - ``window``: one full ring window ``[heat_steps, layers, local]``
+      (DeepInfer-style resident counters) — the D2H sync happens only at heat
+      window boundaries; the worker then replays the slow ring one step per
+      window row, preserving per-step semantics (launches, record_step).
+
+    Either way the CPU never blocks the decode stream: transfers run on the
+    private stream, ordered after the submitted decode-stream event.
     """
 
     def __init__(self, runtime, ep_size: int, ep_rank: int):
@@ -55,12 +63,25 @@ class _AsyncFlushWorker:
         self.ep_rank = ep_rank
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._stop = threading.Event()
+        # Double-buffer handshake: the producer may only reuse a window once
+        # the worker's D2H has finished (flag set after the private-stream
+        # synchronize below).
+        self._window_free: dict[int, bool] = {}
         self._thread = threading.Thread(target=self._loop, name="mp-eplb-async", daemon=True)
         self._thread.start()
 
-    def submit(self, stacked: torch.Tensor, event) -> None:
-        """Hand one staged window to the worker (non-blocking)."""
-        self._queue.put((stacked, event))
+    def submit_step(self, stacked: torch.Tensor, event) -> None:
+        """Hand one staged per-step counter tensor (non-blocking)."""
+        self._queue.put(("step", stacked, event, None))
+
+    def submit_window(self, window: torch.Tensor, event, buffer_id: int) -> None:
+        """Hand one full ring window (non-blocking); caller must have checked
+        ``window_free[buffer_id]``."""
+        self._window_free[buffer_id] = False
+        self._queue.put(("window", window, event, buffer_id))
+
+    def window_free(self, buffer_id: int) -> bool:
+        return self._window_free.get(buffer_id, True)
 
     def _loop(self) -> None:
         stream = None
@@ -70,33 +91,42 @@ class _AsyncFlushWorker:
         start = self.ep_rank * local_n
         pad_head = [0] * start
         pad_tail = [0] * (total_n - start - local_n)
+
+        def to_global(rows_per_layer):
+            return [pad_head + layer_rows + pad_tail for layer_rows in rows_per_layer]
+
         while not self._stop.is_set():
             try:
-                stacked, event = self._queue.get(timeout=1.0)
+                kind, payload, event, buffer_id = self._queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             try:
                 if stream is None:
-                    stream = torch.npu.Stream(device=stacked.device)
+                    stream = torch.npu.Stream(device=payload.device)
                 # Cross-stream dependency: the staged tensor is produced on
                 # the decode stream; wait for that event here (CPU does not
                 # block — this only orders the private stream).
                 if event is not None:
                     stream.wait_event(event)
                 with torch.npu.stream(stream):
-                    if pinned is None or pinned.shape != stacked.shape:
+                    if pinned is None or pinned.shape != payload.shape:
                         pinned = torch.empty(
-                            stacked.shape, dtype=stacked.dtype, device="cpu", pin_memory=True
+                            payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True
                         )
-                    pinned.copy_(stacked, non_blocking=True)
+                    pinned.copy_(payload, non_blocking=True)
                 # Only this private stream is synchronized — the decode
                 # stream keeps flowing.
                 stream.synchronize()
-                rows = pinned.tolist()
-                global_rows = [pad_head + layer_rows + pad_tail for layer_rows in rows]
-                self.runtime.feed_global_window(global_rows)
+                if kind == "step":
+                    self.runtime.feed_global_window(to_global(pinned.tolist()))
+                else:
+                    for step_rows in pinned.tolist():
+                        self.runtime.feed_global_window(to_global(step_rows))
+                    self._window_free[buffer_id] = True
             except Exception:
                 # plan-only accounting must never take down the serving path.
+                if kind == "window" and buffer_id is not None:
+                    self._window_free[buffer_id] = True
                 logger.exception("[mp-eplb] async flush failed; skipping this window")
 
     def close(self) -> None:
@@ -104,49 +134,167 @@ class _AsyncFlushWorker:
         self._thread.join(timeout=5.0)
 
 
-class MpEplbDriver:
-    """Owns the MPRuntime and its async flush worker for one worker rank."""
+class _RingFlushState:
+    """Bookkeeping for the device-resident counter ring (CPU-testable).
 
-    def __init__(self, runtime, ep_size: int, ep_rank: int):
+    Per decode step the producer submits exactly two stream-ordered device
+    ops: ``window[i].copy_(counters)`` then ``counters.zero_()``. When the
+    ring wraps, the filled window is shipped to the background worker for the
+    boundary D2H and the producer switches to the other buffer (double
+    buffering; a buffer is reused only after the worker's copy finished).
+    """
+
+    def __init__(self, counters, windows, num_steps: int):
+        assert num_steps >= 1 and len(windows) >= 2
+        self.counters = counters
+        self.windows = windows
+        self.num_steps = num_steps
+        self.index = 0
+        self.active = 0
+        self.window = windows[0]
+        self.row = 0
+        self.shipped_id = 0
+
+    def step(self):
+        """Advance one step; return the filled window at a boundary (else None)."""
+        self.window = self.windows[self.active]
+        self.row = self.index
+        self.index += 1
+        if self.index >= self.num_steps:
+            self.index = 0
+            filled = self.window
+            shipped_id = self.active
+            self.active = 1 - self.active
+            self.shipped_id = shipped_id
+            return filled
+        return None
+
+
+class MpEplbDriver:
+    """Owns the MPRuntime and its async flush worker for one worker rank.
+
+    Flush modes (``MP_EPLB_FLUSH``):
+
+    - ``ring`` (default): device-resident shared counters + ring window; two
+      async device ops per step (ring write + zero), D2H only at heat-window
+      boundaries (DeepInfer-shaped steady state).
+    - ``per_step``: legacy v4 form — per-step stack of the per-layer counters
+      and an async D2H every step.
+    """
+
+    def __init__(self, runtime, ep_size: int, ep_rank: int, flush_mode: str = "ring",
+                 counters=None, window_pair=None):
         self.runtime = runtime
         self.ep_size = ep_size
         self.ep_rank = ep_rank
+        self._flush_mode = flush_mode
         self._worker = _AsyncFlushWorker(runtime, ep_size, ep_rank)
-        self._event = torch.npu.Event()
+        # npu events are created lazily on first use so the driver stays
+        # constructible (and unit-testable) on CPU-only machines.
+        self._event = None
+        self._install_event = None
+        self._ring = None
+        if flush_mode == "ring":
+            self._ring = _RingFlushState(
+                counters, list(window_pair), runtime.controller._heat_steps()
+            )
+
+    def _ensure_event(self):
+        if self._event is None:
+            self._event = torch.npu.Event()
+        return self._event
 
     def flush(self) -> None:
-        """Stage the accumulated window off the hot path (non-blocking).
+        """Stage the accumulated counters off the hot path (non-blocking).
 
-        Submits, on the CURRENT (decode) stream: one ``stack`` of the
-        per-layer counters plus the zeroing of the originals — both are
-        asynchronous ops, stream-ordered after the graph replay, so the next
-        replay sees zeroed counters. Then records an event and hands the
-        staged tensor to the background worker; the D2H copy and the python
-        window work happen on the worker's private stream/thread.
+        Real-migration mode additionally drains ONE layer's deferred device
+        commits (P1 install copies + P2 index refresh) on the CURRENT decode
+        stream — between replays, where bank writes are safe; the transfers
+        themselves overlapped on the migration stream.
         """
+        self._drain_device_commits()
+        if self._ring is not None:
+            self._flush_ring()
+            return
+        # Legacy per-step form: stack + zero of the per-layer counters.
         stacked = self.runtime.stacked_local_loads()
         if stacked is None:
             return
         # stacked was produced (and the originals zeroed) on the current
         # stream; record the event AFTER the stack so the worker's copy sees
         # the completed tensor.
-        self._event.record()
-        self._worker.submit(stacked, self._event)
+        event = self._ensure_event()
+        event.record()
+        self._worker.submit_step(stacked, event)
+
+    def _drain_device_commits(self) -> None:
+        executor = self.runtime.controller.executor
+        if not executor.pending_device_commits():
+            return
+        comm = executor.comm
+        # Bank-slot installs read staging written by the migration stream:
+        # order the decode stream after the transfer-done event first.
+        done_getter = getattr(comm, "last_done_event", None)
+        if callable(done_getter):
+            event = done_getter()
+            if event is not None:
+                event.wait()
+        executor.drain_device_commits(max_layers=1)
+        # Record an install-done event so the next cycle's sends (migration
+        # stream) observe post-install bank bytes.
+        before_issue = getattr(comm, "before_issue", None)
+        if callable(before_issue):
+            if self._install_event is None:
+                self._install_event = torch.npu.Event()
+            self._install_event.record()
+            before_issue(self._install_event)
+
+    def _flush_ring(self) -> None:
+        ring = self._ring
+        boundary = ring.step()
+        # Two stream-ordered async ops on the CURRENT (decode) stream — the
+        # next graph replay accumulates into zeroed rows (DeepInfer step()).
+        ring.window[ring.row].copy_(ring.counters)
+        ring.counters.zero_()
+        if boundary is not None:
+            # Boundary: hand the just-completed window to the worker if its
+            # previous D2H finished; otherwise drop this window (logged) —
+            # accounting degradation only, never a serving-path block.
+            if self._worker.window_free(ring.shipped_id):
+                event = self._ensure_event()
+                event.record()
+                self._worker.submit_window(boundary, event, ring.shipped_id)
+            else:
+                logger.warning(
+                    "[mp-eplb] ring window %d still in flight at boundary; "
+                    "dropping one heat window of accounting", ring.shipped_id,
+                )
 
     def close(self) -> None:
         self._worker.close()
 
 
-def _patch_load_accounting(weights) -> None:
+def _patch_load_accounting(weights, counter_view=None) -> None:
     """Inject slot-level load accounting into one GS32ExpertWeights instance.
 
     The wrapped apply keeps the original compute untouched and adds the raw
     routed-rows counter used by the slow ring (doc C.5). Counter ops are plain
     torch ops on the forward path, so they are recorded into decode graphs and
     replayed with them.
+
+    ``counter_view``: optionally host this layer's counter as a row view of a
+    shared ``[num_layers, local_experts]`` device tensor owned by the driver —
+    the DeepInfer-style resident counter. With one shared tensor the per-step
+    flush becomes a single ring write plus a single zero (2 device ops total)
+    instead of one stack per layer, and the D2H sync happens only at heat
+    window boundaries. Without a view each layer allocates its own counter
+    (legacy/test form).
     """
     device = weights.device
-    weights.moe_load = torch.zeros(weights.num_experts, dtype=torch.int64, device=device)
+    if counter_view is not None:
+        weights.moe_load = counter_view
+    else:
+        weights.moe_load = torch.zeros(weights.num_experts, dtype=torch.int64, device=device)
     original_apply = weights.apply
 
     def counted_apply(hidden_states, group_list, group_list_type, swiglu_limit):
@@ -185,6 +333,37 @@ def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int
     return quant
 
 
+def _resolve_plan_only() -> bool:
+    """MP_EPLB_PLAN_ONLY selects plan-only (default) vs real migration.
+
+    Real migration additionally requires MP_EPLB_MIGRATE_UNSAFE=1 until the
+    routing chain is wired (#5 dispatcher expert_map, #3 zero-count kernel
+    groups): without it the dispatch still routes by the linear baseline
+    while bank bytes move, i.e. silently wrong outputs. The escape hatch
+    exists for P1/P2 transfer-mechanics bring-up on throwaway traffic.
+    """
+    raw = os.environ.get("MP_EPLB_PLAN_ONLY", "1").strip().lower()
+    plan_only = raw not in ("0", "false", "no", "off")
+    if plan_only:
+        return True
+    if os.environ.get("MP_EPLB_MIGRATE_UNSAFE", "").strip() != "1":
+        raise RuntimeError(
+            "MP_EPLB_PLAN_ONLY=0 (real weight migration) requested, but the "
+            "routing chain is not wired yet: dispatcher expert_map still "
+            "routes by the linear baseline (#5) and the kernel has no "
+            "zero-count group support for vacated slots (#3). Serving real "
+            "traffic in this state yields silently wrong outputs. Set "
+            "MP_EPLB_MIGRATE_UNSAFE=1 explicitly for transfer-mechanics "
+            "bring-up on throwaway traffic only."
+        )
+    logger.warning(
+        "[mp-eplb] REAL MIGRATION enabled (bring-up): outputs will be "
+        "incorrect — dispatch routing (#5) and vacated-slot semantics (#3) "
+        "are not wired; use only to validate P1 transfer + P2 index mechanics."
+    )
+    return False
+
+
 def create_mp_eplb_driver(model_runner):
     """Create the driver after load_model when dynamic MP-EPLB is enabled.
 
@@ -207,8 +386,10 @@ def create_mp_eplb_driver(model_runner):
     )
     if not (options.enabled and options.dynamic):
         return None
+    plan_only = _resolve_plan_only()
 
     layers = {}
+    local_to_global: dict[int, list[int]] = {}  # bank slot order -> global id
     ep_size = ep_rank = None
     for name, module in model_runner.model.named_modules():
         weights = getattr(module, "vq2a8_weights", None)
@@ -220,6 +401,12 @@ def create_mp_eplb_driver(model_runner):
         except (ValueError, IndexError):
             layer_idx = len(layers)
         layers[layer_idx] = weights
+        # Bank local id k <-> global id start+k under the linear baseline; the
+        # layer attribute follows the checkpoint inventory order, so sort to
+        # make the positional mapping explicit.
+        local_to_global[layer_idx] = sorted(
+            getattr(module, "vq2a8_local_global_expert_ids", [])
+        )
         if ep_size is None:
             ep_size = getattr(module, "vq2a8_ep_size", 1)
             ep_rank = getattr(module, "vq2a8_ep_rank", 0)
@@ -227,14 +414,32 @@ def create_mp_eplb_driver(model_runner):
         logger.warning("[mp-eplb] dynamic mode enabled but no GS32 expert layers found")
         return None
 
-    # Inject load accounting into every expert layer (op2 GS32 has no switch).
-    for weights in layers.values():
-        _patch_load_accounting(weights)
-
     first = next(iter(layers.values()))
     local_n = first.num_experts
     model_cfg = model_runner.model_config
     quant_types = _global_quant_types(model_cfg.model, local_n * ep_size)
+
+    # Flush form: ring (default) = device-resident shared counters + window-
+    # boundary D2H; per_step = legacy v4 form. Ring needs one shared counter
+    # tensor whose rows are handed to the layers as views (in-graph add_
+    # targets stay stable) plus a double window buffer.
+    flush_mode = os.environ.get("MP_EPLB_FLUSH", "ring").strip().lower()
+    if flush_mode not in ("ring", "per_step"):
+        flush_mode = "ring"
+    counters = window_pair = None
+    if flush_mode == "ring":
+        device = first.device
+        heat_steps = max(1, min(64, len(layers)))
+        counters = torch.zeros(len(layers), local_n, dtype=torch.int64, device=device)
+        window_pair = tuple(
+            torch.zeros(heat_steps, len(layers), local_n, dtype=torch.int64, device=device)
+            for _ in range(2)
+        )
+
+    # Inject load accounting into every expert layer (op2 GS32 has no switch).
+    for row, weights in enumerate(layers.values()):
+        view = counters[row] if counters is not None else None
+        _patch_load_accounting(weights, view)
 
     runtime = MPRuntime(
         options,
@@ -243,16 +448,48 @@ def create_mp_eplb_driver(model_runner):
         ep_rank=ep_rank,
         quant_types=quant_types,
         comm=None,
-        plan_only=True,
+        plan_only=plan_only,
     )
     runtime.controller.bind_geometry(
         hidden=model_cfg.hf_config.hidden_size,
         moe_intermediate=model_cfg.hf_config.moe_intermediate_size,
     )
+    if not plan_only:
+        # #2 fix: the P2 commit path writes weights.resident_mask (global
+        # expert space); production GS32ExpertWeights does not define it.
+        global_experts = local_n * ep_size
+        for weights in layers.values():
+            if not hasattr(weights, "resident_mask"):
+                weights.resident_mask = torch.zeros(
+                    global_experts, dtype=torch.bool, device=weights.device
+                )
+        # Byte geometry per layer: bank slot order (local ids) -> global id ->
+        # w13 quant type (w2 mirrors w13, plan-level simplification #4).
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout
+
+        layouts = {}
+        w13_types = quant_types["w13"]
+        for layer_idx, weights in layers.items():
+            global_ids = local_to_global[layer_idx]
+            layouts[layer_idx] = FullFFNBankLayout(
+                weights.specs,
+                weights.full_ffn_bank["expert_ids"],
+                lambda local, _ids=global_ids, _types=w13_types: _types[_ids[local]],
+            )
+        from vllm.distributed import get_ep_group
+
+        runtime.enable_real_migration(
+            get_ep_group(),
+            lambda layer: layers[layer].full_ffn_bank,
+            lambda layer: layouts[layer],
+        )
     logger.warning(
-        "[mp-eplb] driver created (async): mode=%s plan_only=True layers=%d experts=%d ep=%d/%d "
-        "heat_window=%d steps",
-        options.mode, len(layers), local_n * ep_size, ep_rank, ep_size,
+        "[mp-eplb] driver created (async): mode=%s plan_only=%s flush=%s layers=%d experts=%d "
+        "ep=%d/%d heat_window=%d steps",
+        options.mode, plan_only, flush_mode, len(layers), local_n * ep_size, ep_rank, ep_size,
         runtime.controller._heat_steps(),
     )
-    return MpEplbDriver(runtime, ep_size, ep_rank)
+    return MpEplbDriver(
+        runtime, ep_size, ep_rank,
+        flush_mode=flush_mode, counters=counters, window_pair=window_pair,
+    )

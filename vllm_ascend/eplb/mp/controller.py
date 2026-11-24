@@ -99,6 +99,8 @@ class MPEplbController:
         self.phase = PHASE_HEAT
         self._plan_moves_by_layer: dict[int, list] = {}
         self._migrate_layer = 0
+        self._cycle_applied = 0
+        self._cycle_skipped = 0
         self.cycle_count = 0
         self.last_expected_cost: list[float] = []
         self._layer_load_hook = layer_load_hook
@@ -188,7 +190,7 @@ class MPEplbController:
             layer = self._migrate_layer
             moves = self._plan_moves_by_layer.get(layer, [])
             ops = self.executor.prepare_layer(layer, moves, self.options.staging_buffers)
-            self.executor.issue(ops)
+            self.executor.issue(ops, layer=layer)
 
     def on_step_end(self) -> None:
         if not (self.enabled and self.options.dynamic):
@@ -209,9 +211,22 @@ class MPEplbController:
                 )
                 self._finish_cycle_plan_only()
                 return
-            self.executor.commit_layer(self._migrate_layer)
+            result = self.executor.commit_layer(self._migrate_layer)
+            self._cycle_applied += len(result.applied)
+            self._cycle_skipped += len(result.skipped)
+            if result.applied or result.skipped:
+                logger.info(
+                    "[mp-eplb] cycle=%d migrate: layer=%d applied=%d skipped=%d "
+                    "(pending device commits: %d layer(s))",
+                    self.cycle_count, result.layer, len(result.applied), len(result.skipped),
+                    self.executor.pending_device_commits(),
+                )
             self._migrate_layer += 1
             if self._migrate_layer >= self.num_layers:
+                logger.info(
+                    "[mp-eplb] cycle=%d migrate done: applied=%d skipped=%d move(s) total",
+                    self.cycle_count, self._cycle_applied, self._cycle_skipped,
+                )
                 self._finish_cycle()
 
     def _heat_done(self) -> bool:

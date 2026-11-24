@@ -845,11 +845,13 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch=replace(state.input_batch, num_reqs=len(scheduler_output.num_scheduled_tokens))
             )
 
-        # MP-EPLB slow ring: one collective flush per execute_model call.
+        # MP-EPLB slow ring: one flush per execute_model call.
         # MUST run on every rank for every step (including dummy/profile):
-        # flush contains an EP-group all_gather, and DP ranks may disagree on
-        # dummy_run — skipping on a subset deadlocks the collective. Dummy
-        # load pollution is smoothed by the controller's EWMA window.
+        # DP ranks may disagree on dummy_run and the slow ring advances one
+        # step per call on every rank. Ring flush mode submits two async
+        # device ops (window write + counter zero) and only touches the CPU
+        # at heat-window boundaries; dummy load pollution is smoothed by the
+        # controller's EWMA window.
         driver = getattr(self, "_mp_eplb_driver", None)
         if driver is not None:
             driver.flush()

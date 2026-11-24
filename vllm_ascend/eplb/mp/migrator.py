@@ -14,14 +14,16 @@ operation on fixed-shape tensors — the graph-stable core of the design.
 
 from __future__ import annotations
 
+import logging
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
-
-import torch
 
 from .cost_model import QUANT_TYPES
 from .planner import MOVE_EVICT, MOVE_FILL, MOVE_SWAP, ExpertMove
 from .split_table import SplitTable
+
+logger = logging.getLogger(__name__)
 
 # Per-type resident field names (doc 2.3 ExpertBundle).
 BUNDLE_FIELDS = {
@@ -67,7 +69,7 @@ class P2POp:
 class CommBackend:
     """Interface implemented by the production HCCL backend and test mocks."""
 
-    def issue(self, ops: list[P2POp]) -> object:
+    def issue(self, ops: list[P2POp], *, layer: int | None = None) -> object:
         raise NotImplementedError
 
     def wait(self, handle: object) -> None:
@@ -80,7 +82,7 @@ class InMemoryCommBackend(CommBackend):
     def __init__(self):
         self.issued: list[list[P2POp]] = []
 
-    def issue(self, ops: list[P2POp]) -> object:
+    def issue(self, ops: list[P2POp], *, layer: int | None = None) -> object:
         self.issued.append(list(ops))
         return len(self.issued) - 1
 
@@ -104,15 +106,28 @@ class MigrationExecutor:
         split_tables: dict[int, SplitTable] | None,
         comm: CommBackend,
         device_index_writer=None,  # callable(rank, qtype) -> device tensors; optional
+        rank: int | None = None,  # this worker's EP rank; None = global/test view
+        install_hook=None,  # callable(layer, install_plan); P1 bytes -> bank slots
     ):
         self.placement = placement
         self.split_tables = split_tables or {}
         self.comm = comm
         self.device_index_writer = device_index_writer
+        self.rank = rank
+        self.install_hook = install_hook
         self.state = MoveStage.WAITING
         self._pending: list[ExpertMove] = []
         self._handle = None
         self._staging_used = 0
+        # (move, projection, bytes_entry, scale_entry) — consumed at commit by
+        # the install hook to copy staged bundles into their target bank slots.
+        self._install_plan: list[tuple[ExpertMove, str, int, int]] = []
+        # Device-side commits deferred to the decode stream (see commit_layer):
+        # produced by the background thread, drained by the driver's flush().
+        self._device_lock = threading.Lock()
+        self._pending_installs: list[tuple[int, list]] = []
+        self._pending_index_syncs: set[tuple[int, str | None]] = set()
+        self._index_syncs: set[tuple[int, str | None]] = set()
 
     # -- issue side (forward_before) ----------------------------------------
 
@@ -122,70 +137,149 @@ class MigrationExecutor:
         ordered = [m for m in moves if m.kind == MOVE_EVICT]
         ordered += [m for m in moves if m.kind == MOVE_SWAP]
         ordered += [m for m in moves if m.kind == MOVE_FILL]
-        self._pending = ordered
+        self._pending = []
+        self._install_plan = []
         self._staging_used = 0
         ops: list[P2POp] = []
         for move in ordered:
             if move.kind == MOVE_EVICT:
-                continue  # no transfer
-            for staging_index, (proj, name) in enumerate(self._bundle_of(move)):
-                if staging_index >= staging_capacity:
-                    break
-                ops.append(
-                    P2POp(
-                        kind="send" if move.kind == MOVE_SWAP else "send",
-                        peer_rank=move.dst_rank,
-                        expert_id=move.expert_id,
-                        quant_type=move.quant_type,
-                        projection=proj,
-                        field=name,
-                        staging_index=staging_index,
-                    )
+                self._pending.append(move)  # local table change only, no transfer
+                continue
+            entries = self._allocate_staging(move, staging_capacity)
+            if entries is None:
+                logger.warning(
+                    "[mp-eplb] staging capacity %d exhausted; skipping %s move for expert %d "
+                    "(raise options.n_stage to migrate more experts per layer)",
+                    staging_capacity, move.kind, move.expert_id,
                 )
-                if move.kind == MOVE_SWAP:
-                    ops.append(
-                        P2POp(
-                            kind="recv",
-                            peer_rank=move.src_rank,
-                            expert_id=move.evicted_expert,
-                            quant_type=move.quant_type,
-                            projection=proj,
-                            field=name,
-                            staging_index=staging_index,
-                        )
-                    )
+                continue
+            self._pending.append(move)
+            for projection, (bytes_entry, scale_entry) in entries.items():
+                self._install_plan.append((move, projection, bytes_entry, scale_entry))
+                for field_name in BUNDLE_FIELDS[move.quant_type]:
+                    staging_index = scale_entry if field_name == "row_scale_bits" else bytes_entry
+                    ops.extend(self._ops_for_field(move, projection, field_name, staging_index))
         self.state = MoveStage.READY if ops else MoveStage.TRANSFERRING
         return ops
 
-    def issue(self, ops: list[P2POp]) -> None:
+    def _allocate_staging(self, move: ExpertMove, staging_capacity: int):
+        """Reserve staging entries for one move: per projection a (weight+table)
+        entry plus a row_scale entry. Returns None when capacity is exhausted
+        (the move is skipped whole — partial bundles corrupt banks)."""
+        entries: dict[str, tuple[int, int]] = {}
+        for projection in PROJECTIONS:
+            if self._staging_used + 2 > staging_capacity:
+                return None
+            entries[projection] = (self._staging_used, self._staging_used + 1)
+            self._staging_used += 2
+        return entries
+
+    def _ops_for_field(self, move: ExpertMove, projection: str, field_name: str, staging_index: int):
+        """Rank-relative P2P ops for one bundle field.
+
+        FILL: expert_id travels src -> dst. SWAP: expert_id travels src -> dst
+        and evicted_expert travels dst -> src. A worker only emits the ops for
+        transfers it participates in (rank is None keeps the legacy global
+        view used by the CPU unit tests)."""
+        my = self.rank
+        am_src = my is None or move.src_rank == my
+        am_dst = my is None or move.dst_rank == my
+        ops = []
+        if am_src:
+            ops.append(P2POp(
+                kind="send", peer_rank=move.dst_rank, expert_id=move.expert_id,
+                quant_type=move.quant_type, projection=projection, field=field_name,
+                staging_index=staging_index,
+            ))
+        if am_dst and move.kind == MOVE_FILL:
+            ops.append(P2POp(
+                kind="recv", peer_rank=move.src_rank, expert_id=move.expert_id,
+                quant_type=move.quant_type, projection=projection, field=field_name,
+                staging_index=staging_index,
+            ))
+        if move.kind == MOVE_SWAP:
+            if am_dst:
+                ops.append(P2POp(
+                    kind="send", peer_rank=move.src_rank, expert_id=move.evicted_expert,
+                    quant_type=move.quant_type, projection=projection, field=field_name,
+                    staging_index=staging_index,
+                ))
+            if am_src:
+                ops.append(P2POp(
+                    kind="recv", peer_rank=move.dst_rank, expert_id=move.evicted_expert,
+                    quant_type=move.quant_type, projection=projection, field=field_name,
+                    staging_index=staging_index,
+                ))
+        return ops
+
+    def issue(self, ops: list[P2POp], layer: int | None = None) -> None:
         if self.state != MoveStage.READY or not ops:
             return
-        self._handle = self.comm.issue(ops)
+        self._handle = self.comm.issue(ops, layer=layer)
         self.state = MoveStage.TRANSFERRING
 
     # -- commit side (forward_end) -------------------------------------------
 
     def commit_layer(self, layer: int) -> LayerCommitResult:
+        """Wait for the transfer, apply HOST tables now, defer device writes.
+
+        Device-side effects (P1 install copies into bank slots + P2 index
+        refresh) are queued rather than executed: they must run on the decode
+        stream between graph replays (bank reads), i.e. from the driver's
+        flush(), not from this (background) thread. Transfers themselves run
+        on the backend's dedicated migration stream and overlap decode.
+        """
         if self.state != MoveStage.TRANSFERRING:
             raise RuntimeError("commit_layer requires an issued (or empty) transfer.")
         if self._handle is not None:
             self.comm.wait(self._handle)
             self._handle = None
         result = LayerCommitResult(layer=layer)
+        self._index_syncs.clear()
         for move in self._pending:
             try:
                 self._apply(move)
                 result.applied.append(move)
             except ValueError:
                 result.skipped.append(move)  # rollback: P1 left untouched
+        with self._device_lock:
+            if self._install_plan:
+                self._pending_installs.append((layer, self._install_plan))
+            if self._index_syncs:
+                self._pending_index_syncs.update(self._index_syncs)
         self._pending = []
+        self._install_plan = []
         self.state = MoveStage.WAITING
         return result
 
-    # -- P1/P2 application ----------------------------------------------------
+    def drain_device_commits(self, max_layers: int | None = None) -> int:
+        """Execute queued device-side commits on the CALLER's stream.
 
-    def _bundle_of(self, move: ExpertMove):
-        return list(BundleSpec(move.quant_type, move.expert_id, move.src_slot).field_names())
+        The driver calls this from flush() (decode stream, between replays):
+        install copies read staging written by the migration stream and write
+        bank slots the next replay will read — both orderings are only safe
+        when the ops are stream-ordered with the replays. ``max_layers``
+        spreads one layer's installs per step (amortization, doc 2.5).
+        """
+        drained = 0
+        with self._device_lock:
+            while self._pending_installs and (max_layers is None or drained < max_layers):
+                layer, plan = self._pending_installs.pop(0)
+                if self.install_hook is not None:
+                    self.install_hook(layer, plan)
+                drained += 1
+            index_syncs = sorted(self._pending_index_syncs)
+            self._pending_index_syncs.clear()
+        if self.device_index_writer is not None:
+            for rank, quant_type in index_syncs:
+                self.device_index_writer(rank, quant_type)
+        return drained
+
+    def pending_device_commits(self) -> int:
+        with self._device_lock:
+            return len(self._pending_installs)
+
+    # -- P1/P2 application ----------------------------------------------------
 
     def _apply(self, move: ExpertMove) -> None:
         table = self.placement[move.dst_rank]
@@ -205,8 +299,7 @@ class MigrationExecutor:
             self._split_add(move.expert_id, move.dst_rank)
         else:
             raise ValueError(f"Unknown move kind {move.kind!r}.")
-        if self.device_index_writer is not None:
-            self.device_index_writer(move.dst_rank, move.quant_type)
+        self._index_syncs.add((move.dst_rank, move.quant_type))
 
     def _split_add(self, expert: int, rank: int) -> None:
         for split in self.split_tables.values():

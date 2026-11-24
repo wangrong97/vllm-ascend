@@ -127,7 +127,7 @@ class TestCommitProtocol:
                            "src_rank": 0, "src_slot": 1, "dst_rank": 1, "dst_slot": 1,
                            "evicted_expert": 5})(),
         ]
-        ops = executor.prepare_layer(0, moves, staging_capacity=2)
+        ops = executor.prepare_layer(0, moves, staging_capacity=8)
         assert executor.state == MoveStage.READY
         executor.issue(ops)
         assert executor.state == MoveStage.TRANSFERRING
@@ -210,12 +210,16 @@ def _restore_apply(weights, original):
     weights._apply_full_ffn = original
 
 
-def _make_weights(mode, ep_size=2):
-    """Full-FFN GS32ExpertWeights with optional MP-EPLB spare capacity."""
-    from vllm_ascend.eplb.mp.config import OFF_OPTIONS, get_mp_eplb_options
+def _make_weights(mode=None, ep_size=2):
+    """Full-FFN GS32ExpertWeights in the op2 (no constructor switch) form.
+
+    Accounting is attached the production way — the driver's
+    ``_patch_load_accounting`` wrapper — when ``mode`` is given.
+    """
     from vllm_ascend.ops.fused_moe.vq2a8_gs32 import GS32ExpertWeights
     from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_format import GS32ProjectionSpec
     from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_full_ffn_layout import build_full_ffn_bank
+    from vllm_ascend.worker.v2.eplb_mp_driver import _patch_load_accounting
 
     specs = {
         "gate_up": GS32ProjectionSpec(128, 256),
@@ -229,58 +233,78 @@ def _make_weights(mode, ep_size=2):
         expert_ids=live_ids,
         quant_types={kind: {e: "vq2" for e in live_ids} for kind in ("gate_up", "down")},
     )
-    mp = get_mp_eplb_options({"eplb": mode}) if mode else OFF_OPTIONS
     layer.vq2a8_full_ffn_bank = build_full_ffn_bank(layer, layer_spec, swiglu_limit=0.0)
-    return GS32ExpertWeights(
-        layer, layer_spec, {"gs32_execution": "fused"}, mp_eplb=mp, _test_ops=_FakeOps(),
+    weights = GS32ExpertWeights(
+        layer, layer_spec, _test_ops=_FakeOps(),
         _test_activation=types.SimpleNamespace(),
     )
+    if mode:
+        _patch_load_accounting(weights)
+    return weights
 
 
 class TestGS32SwitchGating:
     def test_off_keeps_baseline_attributes(self):
-        weights = _make_weights("off")
-        assert not weights.eplb_enabled
-        assert weights.moe_load is None
-        pass
+        weights = _make_weights()  # no accounting patch
+        assert getattr(weights, "moe_load", None) is None
+        ids = weights.full_ffn_expert_ids.tolist()
+        assert ids == list(range(4))  # linear local ids
 
     def test_on_adds_accounting_and_capacity(self):
         weights = _make_weights("static", ep_size=2)
-        assert weights.eplb_enabled
+        # moe_load is sized by weights.num_experts (the layer's expert count).
         assert weights.moe_load is not None and tuple(weights.moe_load.shape) == (8,)
-        # spare = R_vq2(default 4) // ep_size(2) = 2 extra tail slots.
-        assert weights.full_ffn_bank["spare_slots"] == {}  # clean layout, no spare
         ids = weights.full_ffn_expert_ids.tolist()
         assert ids == [0, 1, 2, 3]  # clean layout, no spare entries
-        assert weights.full_ffn_spare_indices == frozenset()
         slots = weights.full_ffn_logical_slots.tolist()
-        assert slots[0] == 0 and slots[7] == -1
-        assert bool(weights.resident_mask[:4].all()) and not bool(weights.resident_mask[4:].any())
+        assert slots[0] == 0 and slots[3] == 3 and slots[7] == -1
+        # resident_mask is driver-allocated (global id space), not constructor.
+        assert not hasattr(weights, "resident_mask")
 
     def test_apply_records_load_only_when_enabled(self):
-        # group_list counts (type 1) for 8 logical experts.
+        # group_list counts (type 1) — one per logical expert (layer says 8).
         group_list = torch.tensor([2, 1, 0, 1, 0, 0, 0, 0], dtype=torch.int64)
         hidden = torch.zeros((4, 256), dtype=torch.bfloat16)
-        weights_off = _make_weights("off")
+        weights_off = _make_weights()
         weights_on = _make_weights("static", ep_size=2)
         original_off = _apply_capture(weights_off)
         original_on = _apply_capture(weights_on)
         weights_off.apply(hidden, group_list, 1, None)
         weights_on.apply(hidden, group_list, 1, None)
-        assert weights_off.moe_load is None
+        assert getattr(weights_off, "moe_load", None) is None
         assert weights_on.moe_load.tolist() == [2, 1, 0, 1, 0, 0, 0, 0]
         _restore_apply(weights_off, original_off)
         _restore_apply(weights_on, original_on)
 
     def test_commit_hooks_update_indexes(self):
+        # Post-op2 the P2 path lives in MPRuntime._sync_device_indexes; the
+        # constructor-level spare hooks are gone. Exercise the guarded write:
+        # linear placement round-trips; ids beyond the local id space skip.
+        from vllm_ascend.eplb.mp.controller import MPEplbController
+        from vllm_ascend.eplb.mp.full_ffn_runtime import MPRuntime
+
         weights = _make_weights("static", ep_size=2)
-        # Clean layout (no spare entries): spare_indices empty, hooks reject.
-        assert weights.full_ffn_spare_indices == frozenset()
-        try:
-            weights.commit_fill(4, 6)
-            raise AssertionError("should reject non-spare slot")
-        except ValueError:
-            pass
+        weights.resident_mask = torch.zeros(8, dtype=torch.bool)
+        # Simulate production sizing: local id space (4) < global experts (8).
+        weights.full_ffn_logical_slots = torch.full((4,), -1, dtype=torch.int64)
+        options = get_mp_eplb_options({"eplb": "static"})
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=1,
+        )
+        runtime = object.__new__(MPRuntime)
+        runtime.controller = controller
+        runtime.layers = {0: weights}
+        runtime._sync_device_indexes(0)
+        assert weights.full_ffn_expert_ids.tolist() == [0, 1, 2, 3]
+        assert weights.full_ffn_logical_slots.tolist() == [0, 1, 2, 3]
+        assert bool(weights.resident_mask[:4].all()) and not bool(weights.resident_mask[4:].any())
+        # A global expert beyond the local id space is skipped, not fatal.
+        controller.placement[0].slots[("w13", "vq2")][0] = 7
+        runtime._sync_device_indexes(0)
+        assert weights.full_ffn_expert_ids.tolist()[0] == -1  # slot left cleared
+        assert weights.full_ffn_logical_slots.tolist()[0] == -1  # id 7 skipped
+        assert weights.full_ffn_logical_slots.tolist()[1:] == [1, 2, 3]
 
 
 class TestFullFFNRuntimeWiring:
@@ -289,31 +313,463 @@ class TestFullFFNRuntimeWiring:
         return weights, weights.full_ffn_bank
 
     def test_slicer_send_slice_uses_slot_offsets(self):
-        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankSlicer
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout, FullFFNBankSlicer
         from vllm_ascend.eplb.mp.migrator import P2POp
-        from vllm_ascend.eplb.mp.placement import EMPTY_SLOT
+        from vllm_ascend.eplb.mp.placement import build_linear_baseline
 
         weights, bank = self._bank_and_weights()
-        placement = weights._host_placement()
-        slicer = FullFFNBankSlicer(lambda _layer: bank, lambda _rank: placement)
+        # Host mirror as the driver/controller build it (linear baseline, rank 0).
+        quant = {kind: {e: "vq2" for e in range(8)} for kind in ("w13", "w2")}
+        placement = build_linear_baseline(8, 2, 0, quant, {"vq2": 4, "mxfp4": 4})
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        slicer = FullFFNBankSlicer(lambda _layer: bank, lambda _rank: placement, lambda _layer: layout)
         op = P2POp(kind="send", peer_rank=0, expert_id=1, quant_type="vq2", projection="w13", field="packed_zn")
         descriptors = slicer.send_slices(0, [op], rank=0)
-        offsets = bank["weight_offsets"]["gate_up"]
+        offsets = layout.offsets["gate"]
         assert len(descriptors) == 1
         slot = placement.slot_of(1, "w13")[1]
         assert descriptors[0]["bytes"] == offsets[slot + 1] - offsets[slot]
 
     def test_staging_install_roundtrip(self):
-        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNStaging
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout, FullFFNStaging
 
         weights, bank = self._bank_and_weights()
-        offsets = bank["weight_offsets"]["gate_up"]
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        offsets = layout.offsets["gate"]
         slot = 0  # occupied live slot
         source = bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]].clone()
         staging = FullFFNStaging(num_stages=2)
-        table_bytes = bank["fields"]["gate_table"].numel() // len(bank["expert_ids"])
-        staging.bind_layer(0, [{"rows": 0, "weight_bytes": source.numel(), "table_bytes": table_bytes}], source.device)
+        staging.bind_layer(
+            0, [{"rows": 0, "weight_bytes": source.numel(), "table_bytes": layout.table_bytes["gate"]}],
+            source.device,
+        )
         staged = staging.slot(0, 0)
         staged["weight"].copy_(source)
-        staging.install(0, 0, bank, "w13", slot)
+        staging.install(0, 0, bank, layout, "w13", slot)
         assert torch.equal(bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]], source)
+
+
+class TestRealMigrationGating:
+    """MP_EPLB_PLAN_ONLY / MP_EPLB_MIGRATE_UNSAFE switch matrix."""
+
+    def _resolve(self, monkeypatch, plan_only, unsafe):
+        from vllm_ascend.worker.v2.eplb_mp_driver import _resolve_plan_only
+
+        monkeypatch.delenv("MP_EPLB_PLAN_ONLY", raising=False)
+        monkeypatch.delenv("MP_EPLB_MIGRATE_UNSAFE", raising=False)
+        if plan_only is not None:
+            monkeypatch.setenv("MP_EPLB_PLAN_ONLY", plan_only)
+        if unsafe is not None:
+            monkeypatch.setenv("MP_EPLB_MIGRATE_UNSAFE", unsafe)
+        return _resolve_plan_only()
+
+    def test_default_is_plan_only(self, monkeypatch):
+        assert self._resolve(monkeypatch, None, None) is True
+
+    def test_explicit_plan_only_values(self, monkeypatch):
+        for value in ("1", "true", "yes", "on"):
+            assert self._resolve(monkeypatch, value, "1") is True
+
+    def test_migrate_without_unsafe_refuses(self, monkeypatch):
+        from vllm_ascend.worker.v2.eplb_mp_driver import _resolve_plan_only
+
+        monkeypatch.delenv("MP_EPLB_MIGRATE_UNSAFE", raising=False)
+        monkeypatch.setenv("MP_EPLB_PLAN_ONLY", "0")
+        with pytest.raises(RuntimeError, match="MP_EPLB_MIGRATE_UNSAFE"):
+            _resolve_plan_only()
+
+    def test_migrate_with_unsafe_ack(self, monkeypatch):
+        assert self._resolve(monkeypatch, "0", "1") is False
+
+
+class TestStagingCapacityAndInstall:
+    def _fill_move(self, expert, dst_rank, dst_slot):
+        return type("M", (), {
+            "kind": MOVE_FILL, "expert_id": expert, "quant_type": "vq2",
+            "src_rank": 0, "src_slot": expert, "dst_rank": dst_rank, "dst_slot": dst_slot,
+            "evicted_expert": None,
+        })()
+
+    def test_capacity_exhaustion_skips_whole_move(self):
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        placement = _placement(spare=(2, 2))
+        executor = MigrationExecutor(placement, {}, InMemoryCommBackend())
+        moves = [self._fill_move(0, 1, 2), self._fill_move(1, 1, 3)]
+        # One vq2 FILL needs 2 projections x 2 entries = 4; capacity 4 fits
+        # exactly one move, the second is skipped whole (no partial bundle).
+        ops = executor.prepare_layer(0, moves, staging_capacity=4)
+        assert ops and executor.state == MoveStage.READY
+        executor.issue(ops, layer=0)
+        result = executor.commit_layer(0)
+        assert len(result.applied) == 1 and len(result.skipped) == 0
+        assert placement[1].slot_of(0) is not None
+        assert placement[1].slot_of(1) is None  # skipped, placement untouched
+
+    def test_install_deferred_to_drain_one_layer_per_step(self):
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        placement = _placement(spare=(2, 2))
+        calls = []
+        index_syncs = []
+
+        def hook(layer, plan):
+            calls.append((layer, list(plan)))
+
+        executor = MigrationExecutor(
+            placement, {}, InMemoryCommBackend(), install_hook=hook,
+            device_index_writer=lambda rank, qtype=None: index_syncs.append((rank, qtype)),
+        )
+        # Two layers' moves committed from the "background" thread side.
+        for layer, slot in ((0, 2), (1, 3)):
+            ops = executor.prepare_layer(layer, [self._fill_move(0, 1, slot)], staging_capacity=4)
+            executor.issue(ops, layer=layer)
+            executor.commit_layer(layer)
+        assert not calls and not index_syncs  # device writes are deferred
+        assert executor.pending_device_commits() == 2
+        # Host tables already applied at commit (placement moved).
+        assert placement[1].slot_of(0) is not None
+        # Drain executes on the caller's "stream", one layer per step.
+        assert executor.drain_device_commits(max_layers=1) == 1
+        assert len(calls) == 1 and calls[0][0] == 0 and index_syncs  # P1 + P2 together
+        assert executor.drain_device_commits(max_layers=1) == 1
+        assert [c[0] for c in calls] == [0, 1]
+        assert executor.pending_device_commits() == 0
+        move, projection, bytes_entry, scale_entry = calls[0][1][0]
+        assert move.expert_id == 0 and projection in ("w13", "w2")
+        assert scale_entry == bytes_entry + 1  # scale entry follows its bundle
+
+
+class TestDeviceResidentRing:
+    """DeepInfer-style resident counters: ring write + zero per step, boundary D2H."""
+
+    def test_ring_index_and_boundary_alternation(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import _RingFlushState
+
+        counters = torch.zeros(2, 3, dtype=torch.int64)
+        windows = (torch.zeros(4, 2, 3, dtype=torch.int64), torch.zeros(4, 2, 3, dtype=torch.int64))
+        ring = _RingFlushState(counters, list(windows), num_steps=4)
+        boundaries = []
+        for step in range(8):
+            shipped = ring.step()
+            ring.window[ring.row].copy_(ring.counters)
+            ring.counters.zero_()
+            if shipped is not None:
+                boundaries.append(shipped)
+        # Two boundaries in 8 steps; buffers alternate; index wraps to 0.
+        assert len(boundaries) == 2
+        assert boundaries[0] is windows[0] and boundaries[1] is windows[1]
+        assert ring.index == 0 and ring.active == 0
+
+    def test_counter_view_accumulates_into_shared_row(self):
+        weights = _make_weights()  # no accounting yet; attach the view form
+        shared = torch.zeros(1, 8, dtype=torch.int64)
+        from vllm_ascend.worker.v2.eplb_mp_driver import _patch_load_accounting
+
+        _patch_load_accounting(weights, shared[0])
+        original = _apply_capture(weights)
+        group_list = torch.tensor([2, 1, 0, 1, 0, 0, 0, 0], dtype=torch.int64)
+        hidden = torch.zeros((4, 256), dtype=torch.bfloat16)
+        weights.apply(hidden, group_list, 1, None)
+        weights.apply(hidden, group_list, 1, None)
+        assert shared.tolist() == [[4, 2, 0, 2, 0, 0, 0, 0]]
+        shared.zero_()
+        assert shared.tolist() == [[0] * 8]  # zero is one op on the shared tensor
+        _restore_apply(weights, original)
+
+    def test_ring_feeding_equals_legacy_per_step_feeding(self):
+        """The window D2H + per-row replay must preserve controller semantics."""
+        from vllm_ascend.worker.v2.eplb_mp_driver import _RingFlushState
+
+        def fresh_controller():
+            controller = MPEplbController(
+                get_mp_eplb_options({"eplb": "dynamic"}),
+                num_experts=8, ep_size=2, ep_rank=0,
+                quant_types=_quant_types({0, 1, 2, 3}), num_layers=2,
+            )
+            controller.bind_geometry(hidden=256, moe_intermediate=128)
+            return controller
+
+        steps = [
+            torch.tensor([[3, 1, 0, 0], [0, 2, 0, 1]], dtype=torch.int64),
+            torch.tensor([[0, 0, 4, 0], [1, 0, 0, 0]], dtype=torch.int64),
+            torch.tensor([[2, 0, 0, 2], [0, 0, 3, 0]], dtype=torch.int64),
+        ]
+        pad = [0] * 4
+
+        def feed_rows(controller, rows):
+            controller.record_step(
+                {expert: {0: count} for expert, count in enumerate(pad + rows[0] + pad) if count > 0}
+            )
+            controller.record_step(
+                {expert: {1: count} for expert, count in enumerate(pad + rows[1] + pad) if count > 0}
+            )
+            controller.on_step_begin()
+            controller.on_step_end()
+
+        legacy = fresh_controller()
+        for rows in steps:
+            feed_rows(legacy, rows.tolist())
+
+        ring_ctrl = fresh_controller()
+        counters = torch.zeros(2, 4, dtype=torch.int64)
+        window = torch.zeros(len(steps), 2, 4, dtype=torch.int64)
+        ring = _RingFlushState(counters, [window, window.clone()], num_steps=len(steps))
+        shipped = None
+        for step, rows in enumerate(steps):
+            counters.copy_(rows)  # stand-in for the in-graph add_
+            boundary = ring.step()
+            ring.window[ring.row].copy_(ring.counters)
+            ring.counters.zero_()
+            if boundary is not None:
+                shipped = boundary
+        for rows in shipped.tolist():  # boundary replay, one step per row
+            feed_rows(ring_ctrl, rows)
+
+        assert legacy.step == ring_ctrl.step
+        assert legacy._window_rows == ring_ctrl._window_rows
+        assert legacy._window_launches == ring_ctrl._window_launches
+
+
+class _FakeWorker:
+    """CPU stand-in for _AsyncFlushWorker (records submissions)."""
+
+    def __init__(self, free=True):
+        self.free = free
+        self.windows = []
+        self.steps = []
+
+    def window_free(self, buffer_id):
+        return self.free
+
+    def submit_window(self, window, event, buffer_id):
+        self.windows.append((buffer_id, window))
+
+    def submit_step(self, tensor, event):
+        self.steps.append(tensor)
+
+    def close(self):
+        pass
+
+
+class _FakeEvent:
+    def record(self):
+        return None
+
+
+class TestDriverRingFlush:
+    """MpEplbDriver ring mode: 2 ops/step effect, boundary ship, busy drop."""
+
+    def _driver(self, num_layers=3):
+        from vllm_ascend.worker.v2.eplb_mp_driver import MpEplbDriver
+
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic"}),
+            num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=num_layers,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        counters = torch.zeros(num_layers, 4, dtype=torch.int64)
+        heat = controller._heat_steps()  # == num_layers (<= 64)
+        window_pair = tuple(
+            torch.zeros(heat, num_layers, 4, dtype=torch.int64) for _ in range(2)
+        )
+        runtime = types.SimpleNamespace(controller=controller, stacked_local_loads=lambda: None)
+        driver = MpEplbDriver(
+            runtime, 2, 0, flush_mode="ring", counters=counters, window_pair=window_pair
+        )
+        worker = _FakeWorker()
+        driver._worker = worker
+        driver._event = _FakeEvent()
+        return driver, counters, window_pair, worker, heat
+
+    def test_ring_steps_write_rows_and_ship_at_boundary(self):
+        driver, counters, windows, worker, heat = self._driver()
+        for step in range(2 * heat):
+            counters.fill_(step + 1)  # stand-in for the in-graph accumulation
+            driver.flush()
+            assert counters.sum().item() == 0  # zeroed every step (one op)
+        # Every step row of both windows carries its step value
+        # (window is [steps, layers, local_experts]).
+        for window_index, window in enumerate(windows):
+            for r, step_rows in enumerate(window.tolist()):
+                expected = window_index * heat + r + 1
+                assert all(v == expected for layer_row in step_rows for v in layer_row)
+        # Two boundaries shipped, buffer ids alternate, nothing dropped.
+        assert [buffer_id for buffer_id, _ in worker.windows] == [0, 1]
+        assert worker.windows[0][1] is windows[0] and worker.windows[1][1] is windows[1]
+
+    def test_ring_boundary_drop_when_window_busy(self):
+        driver, counters, windows, worker, heat = self._driver()
+        worker.free = False  # worker's D2H "still in flight"
+        for step in range(heat):
+            counters.fill_(step + 1)
+            driver.flush()
+        assert worker.windows == []  # degraded: window dropped, decode never blocked
+        assert counters.sum().item() == 0  # accounting kept flowing
+
+
+class TestRealMigrationP1Install:
+    """MPRuntime._install_moves: staged bytes land in the right bank slots."""
+
+    def _runtime_with_staging(self):
+        from vllm_ascend.eplb.mp.full_ffn_runtime import (
+            FullFFNBankLayout, FullFFNStaging, MPRuntime,
+        )
+
+        weights = _make_weights()
+        bank = weights.full_ffn_bank
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic"}),
+            num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=1,
+        )
+        runtime = object.__new__(MPRuntime)
+        runtime.controller = controller
+        runtime.layers = {0: weights}
+        staging = FullFFNStaging(num_stages=1)
+        shapes = [
+            {"rows": 0, "weight_bytes": layout.slot_bytes["gate"]["vq2"],
+             "table_bytes": layout.table_bytes["gate"]},
+            {"rows": 1, "cols": layout.rows["gate_up"]},
+            {"rows": 0, "weight_bytes": layout.slot_bytes["down"]["vq2"],
+             "table_bytes": layout.table_bytes["down"]},
+            {"rows": 1, "cols": layout.rows["down"]},
+        ]
+        staging.bind_layer(0, shapes, bank["fields"]["gate_weight"].device)
+        runtime._migration_staging = staging
+        runtime._migration_layout_getter = lambda _layer: layout
+        return runtime, weights, bank, layout, staging
+
+    def test_fill_arrival_installs_both_projections(self):
+        runtime, weights, bank, layout, staging = self._runtime_with_staging()
+        move = types.SimpleNamespace(
+            kind=MOVE_FILL, expert_id=6, quant_type="vq2",
+            src_rank=1, src_slot=0, dst_rank=0, dst_slot=2, evicted_expert=None,
+        )
+        # Distinct sentinels per member so a misrouted install cannot pass.
+        staging.slot(0, 0)["weight"].fill_(11)
+        staging.slot(0, 0)["table"].fill_(22)
+        staging.slot(0, 1)["row_scale"].fill_(33)
+        staging.slot(0, 2)["weight"].fill_(44)
+        staging.slot(0, 2)["table"].fill_(55)
+        staging.slot(0, 3)["row_scale"].fill_(66)
+        runtime._install_moves(0, [(move, "w13", 0, 1), (move, "w2", 2, 3)])
+        slot = 2
+        g0, g1 = layout.offsets["gate"][slot], layout.offsets["gate"][slot + 1]
+        assert bool((bank["fields"]["gate_weight"][g0:g1] == 11).all())
+        tb = layout.table_bytes["gate"]
+        assert bool((bank["fields"]["gate_table"][slot * tb:(slot + 1) * tb] == 22).all())
+        assert bool((bank["fields"]["gate_row_scale"][slot] == 33).all())
+        d0, d1 = layout.offsets["down"][slot], layout.offsets["down"][slot + 1]
+        assert bool((bank["fields"]["down_weight"][d0:d1] == 44).all())
+        assert bool((bank["fields"]["down_row_scale"][slot] == 66).all())
+
+    def test_swap_arrival_targets_source_slot(self):
+        runtime, weights, bank, layout, staging = self._runtime_with_staging()
+        move = types.SimpleNamespace(
+            kind="swap", expert_id=3, quant_type="vq2",
+            src_rank=0, src_slot=1, dst_rank=1, dst_slot=0, evicted_expert=7,
+        )
+        staging.slot(0, 0)["weight"].fill_(99)
+        runtime._install_moves(0, [(move, "w13", 0, 1)])
+        # My rank is src (0): the incoming evicted expert lands in src_slot 1.
+        g0, g1 = layout.offsets["gate"][1], layout.offsets["gate"][2]
+        assert bool((bank["fields"]["gate_weight"][g0:g1] == 99).all())
+
+
+class TestLayoutMatchesBankPacking:
+    """FullFFNBankLayout byte geometry must match build_full_ffn_bank packing."""
+
+    def test_send_slices_return_each_slots_bytes(self):
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout, FullFFNBankSlicer
+        from vllm_ascend.eplb.mp.migrator import P2POp
+
+        weights, bank = _make_weights(), None
+        bank = weights.full_ffn_bank
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        quant = {kind: {e: "vq2" for e in range(8)} for kind in ("w13", "w2")}
+        placement = build_linear_baseline(8, 2, 0, quant, {"vq2": 4, "mxfp4": 4})
+        slicer = FullFFNBankSlicer(
+            lambda _l: bank, lambda _r: placement, lambda _l: layout
+        )
+        # Paint every slot region with positional sentinels.
+        for native in ("gate", "down"):
+            offsets = layout.offsets[native]
+            weight = bank["fields"][f"{native}_weight"]
+            for slot in range(len(bank["expert_ids"])):
+                weight[offsets[slot]:offsets[slot + 1]] = torch.arange(
+                    offsets[slot], offsets[slot + 1], dtype=torch.uint8
+                ) if offsets[slot + 1] - offsets[slot] <= 255 else torch.full(
+                    (offsets[slot + 1] - offsets[slot],), slot + 1, dtype=torch.uint8
+                )
+                if slot + 1 > 255:
+                    weight[offsets[slot]:offsets[slot + 1]] = (slot + 1) % 256
+            tb = layout.table_bytes[native]
+            for slot in range(len(bank["expert_ids"])):
+                bank["fields"][f"{native}_table"][slot * tb:(slot + 1) * tb] = (slot + 10)
+                bank["fields"][f"{native}_row_scale"][slot] = 1000 + slot
+        # Every expert's slices must equal exactly its own slot bytes.
+        for expert in range(4):
+            _q, slot = placement.slot_of(expert, "w13")
+            for projection, native, field in (("w13", "gate", "packed_zn"), ("w13", "gate", "pair_lut"),
+                                              ("w13", "gate", "row_scale_bits"),
+                                              ("w2", "down", "packed_zn"), ("w2", "down", "row_scale_bits")):
+                op = P2POp(kind="send", peer_rank=1, expert_id=expert, quant_type="vq2",
+                           projection=projection, field=field)
+                (descriptor,) = slicer.send_slices(0, [op], rank=0)
+                tensor = descriptor["tensor"]
+                offsets = layout.offsets[native]
+                if field == "row_scale_bits":
+                    assert torch.equal(tensor, bank["fields"][f"{native}_row_scale"][slot])
+                elif field == "pair_lut":
+                    tb = layout.table_bytes[native]
+                    assert torch.equal(
+                        tensor, bank["fields"][f"{native}_table"][slot * tb:(slot + 1) * tb]
+                    )
+                else:
+                    assert torch.equal(
+                        tensor, bank["fields"][f"{native}_weight"][offsets[slot]:offsets[slot + 1]]
+                    )
+
+
+class TestControllerMigrationObservability:
+    def test_cycle_counters_and_pending_drain(self):
+        options = get_mp_eplb_options(
+            {"eplb": "dynamic", "eplb_options": {"n_stage": 64}}
+        )
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=2,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 4}, 1: {0: 4}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.phase != "heat"  # planned
+        while controller.phase == "migrate":
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.cycle_count == 1
+        assert controller._cycle_applied + controller._cycle_skipped > 0
+        # Installs deferred to the decode-stream drain; index syncs ride along.
+        assert controller.executor.pending_device_commits() >= 0
+        controller.executor.drain_device_commits()
+        assert controller.executor.pending_device_commits() == 0
+
+
+class TestWorkerLifecycleOnCPU:
+    def test_worker_thread_starts_and_closes_without_npu(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import _AsyncFlushWorker
+
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic"}),
+            num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=1,
+        )
+        runtime = types.SimpleNamespace(controller=controller)
+        worker = _AsyncFlushWorker(runtime, 2, 0)
+        assert worker._thread.is_alive()
+        worker.close()
+        assert not worker._thread.is_alive()

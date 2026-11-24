@@ -21,9 +21,14 @@ registry and the device index sync after each committed layer.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from .migrator import CommBackend, P2POp
+from .planner import MOVE_SWAP
+
+logger = logging.getLogger(__name__)
 
 # Old bundle field names -> packed bank member (identity perm: no bytes).
 _FIELD_TO_MEMBER = {"packed_zn": "weight", "pair_lut": "table", "row_scale_bits": "row_scale", "perm": None,
@@ -31,18 +36,57 @@ _FIELD_TO_MEMBER = {"packed_zn": "weight", "pair_lut": "table", "row_scale_bits"
 PROJECTION_TO_NATIVE = {"w13": "gate", "w2": "down"}
 
 
+class FullFFNBankLayout:
+    """Host-side byte geometry of one packed full-FFN bank (op2 schema).
+
+    The production ``build_full_ffn_bank`` packs each projection as one flat
+    uint8 weight blob with per-slot variable length (vq2 = rows*cols/4 bytes,
+    mxfp4 = rows*cols/2), one flat fixed-slot table blob (rows*cols/SCALE_GROUP
+    per slot) and one fixed ``[slots, rows]`` int64 row_scale. It does not
+    export offsets/geometry, so migration derives them here from the layer
+    specs plus the per-slot quant type (driver's global quant map).
+    """
+
+    def __init__(self, specs, expert_ids, quant_of):
+        """``quant_of(local_expert_id)`` -> ``"vq2" | "mxfp4"`` (w13 type)."""
+        from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_full_ffn_layout import SCALE_GROUP
+
+        self.experts = list(expert_ids)
+        self.offsets: dict[str, list[int]] = {}
+        self.rows: dict[str, int] = {}
+        self.table_bytes: dict[str, int] = {}
+        self.slot_bytes: dict[str, dict[str, int]] = {}
+        for kind, native in (("gate_up", "gate"), ("down", "down")):
+            spec = specs[kind]
+            rows, columns = spec.rows, spec.columns
+            offsets = [0]
+            for local in self.experts:
+                quant = quant_of(local)
+                offsets.append(offsets[-1] + rows * columns // (2 if quant == "mxfp4" else 4))
+            self.offsets[native] = offsets
+            self.rows[kind] = rows
+            self.table_bytes[native] = rows * columns // SCALE_GROUP
+            self.slot_bytes[native] = {
+                quant: rows * columns // (2 if quant == "mxfp4" else 4)
+                for quant in ("vq2", "mxfp4")
+            }
+
+
 class FullFFNBankSlicer:
     """Resolve migration ops into packed bank slice descriptors."""
 
-    def __init__(self, bank_getter, placement_for_rank):
+    def __init__(self, bank_getter, placement_for_rank, layout_getter):
         """``bank_getter(layer)`` -> packed bank dict; ``placement_for_rank(rank)``
-        -> the host :class:`BankSlotTable` mirror used to locate source slots."""
+        -> the host :class:`BankSlotTable` mirror used to locate source slots;
+        ``layout_getter(layer)`` -> :class:`FullFFNBankLayout` byte geometry."""
         self._bank_getter = bank_getter
         self._placement_for_rank = placement_for_rank
+        self._layout_getter = layout_getter
 
     def send_slices(self, layer: int, ops: list[P2POp], rank: int):
         """Outgoing byte ranges for ``expert_id`` resident on ``rank``."""
         bank = self._bank_getter(layer)
+        layout = self._layout_getter(layer)
         table = self._placement_for_rank(rank)
         descriptors = []
         for op in ops:
@@ -53,42 +97,48 @@ class FullFFNBankSlicer:
             if found is None:
                 raise ValueError(f"send op for absent expert {op.expert_id} on rank {rank}.")
             _qtype, slot = found
-            descriptors.append(self._slice(bank, op.projection, member, slot))
+            descriptors.append(self._slice(bank, layout, op.projection, member, slot))
         return descriptors
 
     def recv_shapes(self, layer: int, ops: list[P2POp]):
         """Shape/allocinfo descriptors for staging buffers (one per op)."""
-        bank = self._bank_getter(layer)
+        layout = self._layout_getter(layer)
         descriptors = []
         for op in ops:
             member = _FIELD_TO_MEMBER.get(op.field)
             if member is None:
                 continue
-            descriptors.append(self._shape(bank, op.projection, member, op.quant_type))
+            descriptors.append(self._shape(layout, op.projection, member, op.quant_type))
         return descriptors
 
-    def _slice(self, bank, projection, member, slot):
-        native = PROJECTION_TO_NATIVE[projection]
-        tensor = bank["fields"][f"{native}_{member}"]
-        if member == "row_scale":
-            return {"tensor": tensor[slot], "rows": 1, "bytes": tensor[slot].numel() * tensor.element_size()}
-        native_key = {"w13": "gate_up", "w2": "down"}[projection]
-        start, end = bank["weight_offsets"][native_key][slot], bank["weight_offsets"][native_key][slot + 1]
-        return {"tensor": tensor[start:end], "rows": 0, "bytes": end - start}
+    def bank_device(self, layer: int):
+        """Device of the packed bank tensors (staging must live there)."""
+        return self._bank_getter(layer)["fields"]["gate_weight"].device
 
-    def _shape(self, bank, projection, member, quant_type):
-        geometry = bank["geometry"]
-        kind = {"w13": "gate_up", "w2": "down"}[projection]
-        rows, cols = geometry["rows"][kind], None
+    def _slice(self, bank, layout, projection, member, slot):
+        native = PROJECTION_TO_NATIVE[projection]
+        fields = bank["fields"]
+        if member == "row_scale":
+            tensor = fields[f"{native}_row_scale"][slot]
+            return {"tensor": tensor, "rows": 1, "bytes": tensor.numel() * tensor.element_size()}
+        offsets = layout.offsets[native]
+        if member == "weight":
+            tensor = fields[f"{native}_weight"][offsets[slot] : offsets[slot + 1]]
+            return {"tensor": tensor, "rows": 0, "bytes": offsets[slot + 1] - offsets[slot]}
+        table_bytes = layout.table_bytes[native]
+        tensor = fields[f"{native}_table"][slot * table_bytes : (slot + 1) * table_bytes]
+        return {"tensor": tensor, "rows": 0, "bytes": table_bytes}
+
+    def _shape(self, layout, projection, member, quant_type):
+        native = PROJECTION_TO_NATIVE[projection]
+        rows = layout.rows[{"w13": "gate_up", "w2": "down"}[projection]]
         if member == "row_scale":
             return {"rows": 1, "cols": rows}
-        # Weight blobs are variable-length per quant type; table blobs are
-        # fixed-size per slot (rows * cols / SCALE_GROUP with cols from the
-        # packed gate geometry: cols == gate rows // 2 for down).
-        gate_rows = geometry["rows"]["gate_up"]
-        table_bytes = rows * (gate_rows // 2) // 32
+        table_bytes = layout.table_bytes[native]
         if member == "weight":
-            return {"rows": 0, "weight_bytes": geometry["slot_bytes"][(kind, quant_type)], "table_bytes": table_bytes}
+            # One staging entry serves the whole (weight+table) bundle, sized
+            # for the arriving expert's quant type.
+            return {"rows": 0, "weight_bytes": layout.slot_bytes[native][quant_type], "table_bytes": table_bytes}
         return {"rows": 0, "weight_bytes": 0, "table_bytes": table_bytes}
 
 
@@ -104,7 +154,9 @@ class FullFFNStaging:
         for shape in shapes:
             entry = {}
             if shape["rows"]:
-                entry["row_scale"] = torch.empty(shape["rows"], shape["cols"], dtype=torch.int64, device=device)
+                # Bank row_scale rows are 1-D ([rows] int64 per slot); the
+                # "rows" field here is a discriminator, not a leading dim.
+                entry["row_scale"] = torch.empty(shape["cols"], dtype=torch.int64, device=device)
             else:
                 entry["weight"] = torch.empty(shape["weight_bytes"], dtype=torch.uint8, device=device)
                 entry["table"] = torch.empty(shape["table_bytes"], dtype=torch.uint8, device=device)
@@ -115,13 +167,13 @@ class FullFFNStaging:
         pool = self._buffers[layer]
         return pool[staging_index % len(pool)] if pool else None
 
-    def install(self, layer: int, staging_index: int, bank, projection: str, slot: int):
+    def install(self, layer: int, staging_index: int, bank, layout, projection: str, slot: int):
         """P1: copy one staged bundle into its target packed slot."""
         staged = self.slot(layer, staging_index)
         native = PROJECTION_TO_NATIVE[projection]
-        offsets = bank["weight_offsets"][{"w13": "gate_up", "w2": "down"}[projection]]
+        offsets = layout.offsets[native]
         table = bank["fields"][f"{native}_table"]
-        table_bytes = table.numel() // len(bank["expert_ids"])  # fixed-size slots
+        table_bytes = layout.table_bytes[native]
         for member, tensor in staged.items():
             if member == "row_scale":
                 bank["fields"][f"{native}_row_scale"][slot].copy_(tensor)
@@ -133,35 +185,105 @@ class FullFFNStaging:
 
 
 class HCCLCommBackend(CommBackend):
-    """Issue bundle-slice transfers over HCCL batch isend/irecv."""
+    """Issue bundle-slice transfers over HCCL batch isend/irecv on a
+    dedicated migration stream (overlapped with decode).
+
+    Conforms to :class:`CommBackend`: one ``issue(ops, layer=...)`` call per
+    layer with rank-relative ops (sends resolved against this rank's bank via
+    the slicer, recvs into staging entries). Staging buffers are bound lazily
+    on the first transfer that touches each layer.
+
+    Stream discipline (inter-stream overlap, doc 2.5):
+
+    - transfers run on ``self._stream`` — sends only READ bank bytes (decode
+      replays read them too; reader/reader is safe), recvs write staging that
+      only this backend touches → fully overlapped with decode;
+    - ``last_done_event()`` is recorded on the migration stream after each
+      ``wait()`` completes; the decode-stream drain waits it before copying
+      staging into bank slots (writer/writer ordering);
+    - ``before_issue(stream=None)`` lets the caller make the migration stream
+      wait for the decode stream's install event, so the next cycle's sends
+      observe post-install bank bytes.
+    """
 
     def __init__(self, group, slicer: FullFFNBankSlicer, staging: FullFFNStaging, rank: int):
         self._group = group
         self._slicer = slicer
         self._staging = staging
         self._rank = rank
+        self._stream = None
+        self._done_event = None
 
-    def issue(self, ops, *, layer: int | None = None, recv_ops: list[P2POp] | None = None):
+    def _migration_stream(self, device):
+        if self._stream is None:
+            self._stream = torch.npu.Stream(device=device)
+        return self._stream
+
+    def before_issue(self, event=None) -> None:
+        """Order the migration stream after a decode-stream install event."""
+        if event is not None and self._stream is not None:
+            event.wait(self._stream)
+
+    def last_done_event(self):
+        """Event recorded on the migration stream after the last wait()."""
+        return self._done_event
+
+    def issue(self, ops, *, layer: int | None = None):
         import torch.distributed as dist
 
         if layer is None:
             raise ValueError("HCCLCommBackend.issue requires the migrating layer.")
+        send_ops = [
+            op for op in ops
+            if op.kind == "send" and _FIELD_TO_MEMBER.get(op.field) is not None
+        ]
+        recv_ops = [
+            op for op in ops
+            if op.kind == "recv" and _FIELD_TO_MEMBER.get(op.field) is not None
+        ]
+        self._ensure_staging_bound(layer, recv_ops)
+        device = self._slicer.bank_device(layer)
+        stream = self._migration_stream(device)
         p2p = []
-        for descriptor, op in zip(self._slicer.send_slices(layer, ops, self._rank), ops):
+        for descriptor, op in zip(self._slicer.send_slices(layer, send_ops, self._rank), send_ops):
             view = descriptor["tensor"].contiguous()
             p2p.append(dist.P2POp(dist.isend, view, op.peer_rank, self._group))
-        for op in recv_ops or []:
+        for op in recv_ops:
             member = _FIELD_TO_MEMBER.get(op.field)
             if member is None:
                 continue
             staged = self._staging.slot(layer, op.staging_index)
+            if staged is None:
+                raise ValueError(f"No staging entry {op.staging_index} bound for layer {layer}.")
             target = staged.get("row_scale") if member == "row_scale" else staged.get(member)
             p2p.append(dist.P2POp(dist.irecv, target, op.peer_rank, self._group))
-        return dist.batch_isend_irecv(p2p) if p2p else None
+        if not p2p:
+            return None
+        with torch.npu.stream(stream):
+            return dist.batch_isend_irecv(p2p)
+
+    def _ensure_staging_bound(self, layer: int, recv_ops: list[P2POp]) -> None:
+        if not recv_ops or self._staging.slot(layer, 0) is not None:
+            return
+        descriptors = self._slicer.recv_shapes(layer, recv_ops)
+        aggregated: dict[int, dict[str, int]] = {}
+        for op, shape in zip(recv_ops, descriptors):
+            entry = aggregated.setdefault(
+                op.staging_index, {"rows": 0, "cols": 0, "weight_bytes": 0, "table_bytes": 0}
+            )
+            for key in entry:
+                entry[key] = max(entry[key], shape.get(key, 0))
+        shapes = [aggregated[index] for index in sorted(aggregated)]
+        device = self._slicer.bank_device(layer)
+        self._staging.bind_layer(layer, shapes, device)
 
     def wait(self, handle) -> None:
         for req in handle or ():
             req.wait()
+        if self._stream is not None:
+            if self._done_event is None:
+                self._done_event = torch.npu.Event()
+            self._done_event.record(self._stream)
 
 
 class MPRuntime:
@@ -194,21 +316,81 @@ class MPRuntime:
         }
 
     def _sync_device_indexes(self, rank: int, quant_type: str | None = None) -> None:
-        """Rebuild device index tensors from the host placement mirror (P2)."""
+        """Rebuild device index tensors from the host placement mirror (P2).
+
+        The production bank/index tensors speak LOCAL expert ids under the
+        linear baseline while the controller placement speaks GLOBAL ids, so
+        a non-linear placement cannot be expressed here yet (#5: dispatcher
+        expert_map wiring). Writes are bounded and skipped with a loud log
+        instead of crashing — bring-up traffic must not take down serving.
+        """
         if rank != self.controller.ep_rank:
             return
         table = self.controller.placement[rank]
+        warned = False
         for weights in self.layers.values():
+            num_local_ids = weights.full_ffn_logical_slots.numel()
             weights.full_ffn_expert_ids.fill_(-1)
             weights.full_ffn_logical_slots.fill_(-1)
-            weights.resident_mask.fill_(False)
+            resident_mask = getattr(weights, "resident_mask", None)
+            if resident_mask is not None:
+                resident_mask.fill_(False)
             for qtype in ("vq2", "mxfp4"):
                 for slot, expert in enumerate(table.slots[("w13", qtype)]):
                     if expert < 0:
                         continue
+                    if expert >= num_local_ids:
+                        if not warned:
+                            logger.warning(
+                                "[mp-eplb] P2 sync: global expert %d outside local id space "
+                                "(%d) — device index update requires #5 global-id routing; "
+                                "leaving bank indexes at the linear baseline", expert, num_local_ids,
+                            )
+                            warned = True
+                        continue
                     weights.full_ffn_expert_ids[slot] = expert
                     weights.full_ffn_logical_slots[expert] = slot
-                    weights.resident_mask[expert] = True
+                    if resident_mask is not None:
+                        resident_mask[expert] = True
+
+    def enable_real_migration(self, group, bank_getter, layout_getter) -> None:
+        """Swap the executor onto the HCCL backend + staging install path.
+
+        ``bank_getter(layer)`` returns the packed full-FFN bank dict of that
+        local layer; ``layout_getter(layer)`` its :class:`FullFFNBankLayout`.
+        Called by the driver once per worker after the runtime is constructed
+        and the migration mode has passed its pre-flight checks.
+        """
+        self._migration_staging = FullFFNStaging(self.controller.options.staging_buffers)
+        slicer = FullFFNBankSlicer(
+            bank_getter, lambda rank: self.controller.placement[rank], layout_getter
+        )
+        self._migration_layout_getter = layout_getter
+        self.controller.executor.comm = HCCLCommBackend(
+            group, slicer, self._migration_staging, self.controller.ep_rank
+        )
+        self.controller.executor.rank = self.controller.ep_rank
+        self.controller.executor.install_hook = self._install_moves
+
+    def _install_moves(self, layer: int, install_plan) -> None:
+        """P1: copy staged bundles into their target bank slots at commit."""
+        weights = self.layers.get(layer)
+        staging = getattr(self, "_migration_staging", None)
+        layout_getter = getattr(self, "_migration_layout_getter", None)
+        if weights is None or staging is None or layout_getter is None:
+            return
+        bank = weights.full_ffn_bank
+        layout = layout_getter(layer)
+        my_rank = self.controller.ep_rank
+        for move, projection, bytes_entry, scale_entry in install_plan:
+            if move.dst_rank == my_rank:
+                target_slot = move.dst_slot  # arriving: move.expert_id
+            elif move.kind == MOVE_SWAP and move.src_rank == my_rank:
+                target_slot = move.src_slot  # arriving: move.evicted_expert
+            else:
+                continue
+            staging.install(layer, bytes_entry, bank, layout, projection, target_slot)
+            staging.install(layer, scale_entry, bank, layout, projection, target_slot)
 
     def on_step_end(self) -> None:
         """Feed per-layer logical row counters, then advance the slow ring.
