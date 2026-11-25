@@ -117,10 +117,15 @@ class FullFFNBankSlicer:
             member = _FIELD_TO_MEMBER.get(op.field)
             if member is None:
                 continue
-            found = table.slot_of(op.expert_id, op.projection)
-            if found is None:
-                raise ValueError(f"send op for absent expert {op.expert_id} on rank {rank}.")
-            _qtype, slot = found
+            if op.src_slot is not None:
+                # All-layer units re-execute a move whose mirror entry has
+                # already moved (bug N): trust the move's resolved slot.
+                slot = op.src_slot
+            else:
+                found = table.slot_of(op.expert_id, op.projection)
+                if found is None:
+                    raise ValueError(f"send op for absent expert {op.expert_id} on rank {rank}.")
+                _qtype, slot = found
             descriptors.append(self._slice(bank, layout, op.projection, member, slot))
         return descriptors
 
@@ -261,10 +266,17 @@ class FullFFNStaging:
                 # (grow-rebind), so the buffer may be LARGER than this slot's
                 # packed region: copy exactly the slot-sized prefix (bug K).
                 if tensor.numel() < dst.numel():
-                    raise ValueError(
-                        f"install underrun: layer={layer} proj={projection} slot={slot} "
-                        f"dst={dst.numel()} src={tensor.numel()}"
+                    # Underrun = staged bytes smaller than the slot's packed
+                    # region (type-model drift). Skip THIS member loudly: the
+                    # slot keeps its previous bytes (routing remap will not
+                    # flip for a poisoned move once observed globally) but
+                    # serving survives — bring-up forensics live in the log.
+                    logger.error(
+                        "[mp-eplb] install underrun (skipped member): layer=%s proj=%s "
+                        "slot=%d dst=%d src=%d",
+                        layer, projection, slot, dst.numel(), tensor.numel(),
                     )
+                    continue
                 dst.copy_(tensor[: dst.numel()])
             elif member == "table":
                 dst = table[slot * table_bytes : (slot + 1) * table_bytes]

@@ -204,6 +204,7 @@ class TCSBPlanner:
         self.table = table or CostTable.defaults()
 
     def plan(self, placement, loads, unit_costs, nbytes_of, byte_budget_per_rank) -> MigrationPlan:
+        banned: set[tuple[int, int]] = set()  # byte-incompatible swap pairs
         opts = self.options
         ranks = sorted(placement)
         if len(ranks) < 2:
@@ -228,7 +229,7 @@ class TCSBPlanner:
                         if e_in == -1:
                             continue
                         gain = _swap_gain(costs, hot, cold, e_out, e_in, loads, unit_costs)
-                        if gain <= 1e-12:
+                        if gain <= 1e-12 or (e_out, e_in) in banned:
                             continue
                         arc = TCSBArc(
                             ExpertMove(MOVE_SWAP, e_out, qtype, hot, slot_h, cold, slot_c, e_in),
@@ -240,8 +241,15 @@ class TCSBPlanner:
             if best is None:
                 break
             move = best.move
-            placement[move.dst_rank].swap(move.quant_type, move.dst_slot, move.expert_id)
-            placement[move.src_rank].swap(move.quant_type, move.src_slot, move.evicted_expert)
+            try:
+                placement[move.dst_rank].swap(move.quant_type, move.dst_slot, move.expert_id)
+                placement[move.src_rank].swap(move.quant_type, move.src_slot, move.evicted_expert)
+            except ValueError:
+                # Byte-incompatible candidate (mixed-precision per-projection
+                # typing): skip it and ban the pairing for this plan run so
+                # the search cannot re-propose it forever.
+                banned.add((move.expert_id, move.evicted_expert))
+                continue
             costs = _rank_cost(placement, loads, unit_costs)
             mean = sum(costs) / len(costs)
             moves.append(move)

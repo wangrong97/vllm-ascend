@@ -64,6 +64,7 @@ class P2POp:
     projection: str
     field: str
     staging_index: int = 0
+    src_slot: int | None = None  # resolved from the move (mirror may have moved)
 
 
 class CommBackend:
@@ -199,6 +200,7 @@ class MigrationExecutor:
                 kind="send", peer_rank=move.dst_rank, expert_id=move.expert_id,
                 quant_type=move.quant_type, projection=projection, field=field_name,
                 staging_index=staging_index,
+                src_slot=move.src_slot,
             ))
         if am_dst:
             # expert_id lands in dst_slot for BOTH fill and swap (bring-up
@@ -215,6 +217,7 @@ class MigrationExecutor:
                     kind="send", peer_rank=move.src_rank, expert_id=move.evicted_expert,
                     quant_type=move.quant_type, projection=projection, field=field_name,
                     staging_index=staging_index,
+                    src_slot=move.dst_slot,  # evicted lives in the dst slot
                 ))
             if am_src:
                 ops.append(P2POp(
@@ -314,6 +317,8 @@ class MigrationExecutor:
     # -- P1/P2 application ----------------------------------------------------
 
     def _apply(self, move: ExpertMove) -> None:
+        if not getattr(move, "apply_mirror", True):
+            return  # all-layer units: mirror mutates once, on the final unit
         table = self.placement[move.dst_rank]
         if move.kind == MOVE_EVICT:
             table.evict(move.quant_type, move.dst_slot, move.expert_id)

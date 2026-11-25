@@ -650,7 +650,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             input_ids=input_ids,
         )
         if self.log2phy is not None:
-            topk_ids = self.log2phy[topk_ids]
+            # Preserve the router's topk_ids dtype: the indexing output
+            # inherits log2phy's (int64) and npu_moe_init_routing_v2 rejects
+            # the widened ids (bring-up bug L, 11-25).
+            topk_ids = self.log2phy[topk_ids].to(topk_ids.dtype)
 
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:

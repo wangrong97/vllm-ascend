@@ -36,6 +36,19 @@ PHASE_PLAN = "plan"
 PHASE_MIGRATE = "migrate"
 
 
+class _MoveCarrier:
+    """Wraps a frozen ExpertMove; suppresses the shared-mirror mutation."""
+
+    __slots__ = ("move", "apply_mirror")
+
+    def __init__(self, move):
+        self.move = move
+        self.apply_mirror = False
+
+    def __getattr__(self, name):
+        return getattr(self.move, name)
+
+
 class MPEplbController:
     """One instance per rank owns the local placement mirror and split tables."""
 
@@ -278,11 +291,18 @@ class MPEplbController:
         # routing map are model-wide; a move executed on one layer only would
         # leave the other layers' banks contradicting the mirror). Units are
         # interleaved so each migrate step still transfers one layer's bundle.
-        self._plan_units = [
-            (layer, [move])
-            for move in all_moves
-            for layer in range(self.num_layers)
-        ]
+        self._plan_units = []
+        last_layer = self.num_layers - 1
+        for move in all_moves:
+            for layer in range(self.num_layers):
+                if layer < last_layer:
+                    # ExpertMove is frozen: shadow with a mutable carrier so
+                    # the executor skips the (shared) mirror until the final
+                    # unit of this move.
+                    carrier = _MoveCarrier(move)
+                    self._plan_units.append((layer, [carrier]))
+                else:
+                    self._plan_units.append((layer, [move]))
         self._plan_moves_by_layer = {
             layer: [m for (l, ms) in self._plan_units if l == layer for m in ms]
             for layer in range(self.num_layers)
