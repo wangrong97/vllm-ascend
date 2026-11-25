@@ -546,6 +546,7 @@ def create_mp_eplb_driver(model_runner):
 
     layers = {}
     local_to_global: dict[int, list[int]] = {}  # bank slot order -> global id
+    inventories: dict[int, tuple] = {}           # full per-layer inventory order
     module_quant_types: dict[int, dict | None] = {}
     routed_modules = []
     ep_size = ep_rank = None
@@ -560,12 +561,12 @@ def create_mp_eplb_driver(model_runner):
         except (ValueError, IndexError):
             layer_idx = len(layers)
         layers[layer_idx] = weights
-        # Bank local id k <-> global id start+k under the linear baseline; the
-        # layer attribute follows the checkpoint inventory order, so sort to
-        # make the positional mapping explicit.
-        local_to_global[layer_idx] = sorted(
+        # Bank slot i packs the i-th INVENTORY expert of this rank's range
+        # (global_ids[i], NOT start+i) — keep the original order (bug O).
+        local_to_global[layer_idx] = list(
             getattr(module, "vq2a8_local_global_expert_ids", [])
         )
+        inventories[layer_idx] = tuple(getattr(module, "vq2a8_inventory", ()))
         # Ground-truth per-layer type table from the loaded inventory (the
         # packed bank is built from it); experts.json is only a fallback.
         module_quant_types[layer_idx] = getattr(module, "vq2a8_quant_types", None)
@@ -634,13 +635,47 @@ def create_mp_eplb_driver(model_runner):
         for layer_idx, table in module_quant_types.items():
             if table and all(proj in table for proj in ("w13", "w2")):
                 per_layer[layer_idx] = table
+
+        # Ground-truth per-slot types from the packed precision bitmaps
+        # (gate_w4/down_w4: bit i set = slot i is mxfp4; written at bank
+        # build and immutable). One EP all_gather makes every rank's slot
+        # types deterministically available everywhere — the inventory
+        # arithmetic kept drifting from the real packing (bug O-2).
+        import torch.distributed as dist
+
+        def _bitmap_types(bank, key):
+            words = bank[key]
+            types = []
+            for slot in range(local_n):
+                bit = (int(words[slot // 32].item()) >> (slot % 32)) & 1
+                types.append("mxfp4" if bit else "vq2")
+            return types
+
+        num_layers = len(layers)
+        bank_device = next(iter(layers.values())).device
+        mine = torch.zeros(2, num_layers, local_n, dtype=torch.uint8, device=bank_device)
+        for layer_idx, weights in layers.items():
+            bank = weights.full_ffn_bank
+            for pi, key in enumerate(("gate_w4", "down_w4")):
+                for slot, t in enumerate(_bitmap_types(bank, key)):
+                    mine[pi, layer_idx, slot] = 1 if t == "mxfp4" else 0
+        gathered = None
+        if ep_size > 1:
+            gathered = [torch.zeros_like(mine) for _ in range(ep_size)]
+            dist.all_gather(gathered, mine)
+        else:
+            gathered = [mine]
+
+        def slot_type(rank: int, layer: int, projection: str, slot: int) -> str:
+            pi = 0 if projection == "w13" else 1
+            bit = int(gathered[rank][pi, layer, slot].item())
+            return "mxfp4" if bit else "vq2"
         for layer_idx, weights in layers.items():
             global_ids = local_to_global[layer_idx]
-            types_l = per_layer[layer_idx]
             layouts[layer_idx] = FullFFNBankLayout(
                 weights.specs,
                 weights.full_ffn_bank["expert_ids"],
-                lambda local, projection, _ids=global_ids, _t=types_l: _t[projection][_ids[local]],
+                lambda local, projection, _l=layer_idx: slot_type(ep_rank, _l, projection, local),
                 global_ids=global_ids,
             )
 
@@ -654,17 +689,14 @@ def create_mp_eplb_driver(model_runner):
             expert's per-projection byte size equals the slot's packed
             baseline size on that layer."""
             table_l = per_layer[layer]
-            local_n_l = local_n
 
             def endpoint_ok(arriving, rank, slot) -> bool:
                 if arriving is None:
                     return True
-                baseline_global = rank * local_n_l + slot
                 for projection in ("w13", "w2"):
-                    native = {"w13": "gate", "w2": "down"}[projection]
-                    slot_type = table_l[projection].get(baseline_global, "vq2")
-                    arriving_type = table_l[projection].get(arriving, "vq2")
-                    if slot_type != arriving_type:
+                    slot_t = slot_type(rank, layer, projection, slot)
+                    arriving_t = table_l[projection].get(arriving, "vq2")
+                    if slot_t != arriving_t:
                         return False
                 return True
 

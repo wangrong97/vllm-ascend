@@ -139,6 +139,11 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         layer.vq2a8_ep_size = placement.ep_size
         layer.vq2a8_ep_rank = placement.ep_rank
         layer.vq2a8_local_global_expert_ids = placement.global_ids
+        # Full per-layer inventory ORDER (global ids, pre-filter): the bank
+        # packs slot i with global_ids[i] = the i-th inventory expert in this
+        # rank's range — NOT start+i. Every rank can derive every rank's
+        # slot->global map from this (bug O root cause, 11-25).
+        layer.vq2a8_inventory = tuple(self.layer_spec.expert_ids)
         # Ground-truth per-layer/per-projection type table (global keys) used
         # by the MP-EPLB migration byte geometry — the packed bank is built
         # from this exact inventory, so it can never drift from experts.json.
