@@ -98,6 +98,8 @@ class MPEplbController:
         self.step = 0
         self.phase = PHASE_HEAT
         self._plan_moves_by_layer: dict[int, list] = {}
+        self._plan_units: list[tuple[int, list]] = []
+        self._migrate_units_total = 0
         self._migrate_layer = 0
         self._cycle_applied = 0
         self._cycle_skipped = 0
@@ -187,8 +189,10 @@ class MPEplbController:
         if self.phase == PHASE_MIGRATE:
             if self.plan_only:
                 return
-            layer = self._migrate_layer
-            moves = self._plan_moves_by_layer.get(layer, [])
+            if self._plan_units:
+                layer, moves = self._plan_units[self._migrate_layer]
+            else:
+                layer, moves = self._migrate_layer, self._plan_moves_by_layer.get(self._migrate_layer, [])
             # Capacity counts bundle ENTRIES: one move needs 2 projections x
             # (weight+table entry, row_scale entry) = 4. n_stage is the buffer
             # double-buffering depth, a different concept — derive a floor of
@@ -217,7 +221,8 @@ class MPEplbController:
                 )
                 self._finish_cycle_plan_only()
                 return
-            result = self.executor.commit_layer(self._migrate_layer)
+            unit_layer = self._plan_units[self._migrate_layer][0] if self._plan_units else self._migrate_layer
+            result = self.executor.commit_layer(unit_layer)
             self._cycle_applied += len(result.applied)
             self._cycle_skipped += len(result.skipped)
             if result.applied or result.skipped:
@@ -228,7 +233,7 @@ class MPEplbController:
                     self.executor.pending_device_commits(),
                 )
             self._migrate_layer += 1
-            if self._migrate_layer >= self.num_layers:
+            if self._migrate_layer >= max(1, self._migrate_units_total):
                 logger.info(
                     "[mp-eplb] cycle=%d migrate done: applied=%d skipped=%d move(s) total",
                     self.cycle_count, self._cycle_applied, self._cycle_skipped,
@@ -269,10 +274,21 @@ class MPEplbController:
         all_moves = moves_a + plan.moves
         self.last_expected_cost = plan.expected_cost
 
-        self._plan_moves_by_layer = {layer: [] for layer in range(self.num_layers)}
-        for index, move in enumerate(all_moves):
-            self._plan_moves_by_layer[index % self.num_layers].append(move)
-        self._migrate_layer = 0
+        # Every move applies to EVERY layer (the placement mirror and the
+        # routing map are model-wide; a move executed on one layer only would
+        # leave the other layers' banks contradicting the mirror). Units are
+        # interleaved so each migrate step still transfers one layer's bundle.
+        self._plan_units = [
+            (layer, [move])
+            for move in all_moves
+            for layer in range(self.num_layers)
+        ]
+        self._plan_moves_by_layer = {
+            layer: [m for (l, ms) in self._plan_units if l == layer for m in ms]
+            for layer in range(self.num_layers)
+        }
+        self._migrate_layer = 0  # unit cursor
+        self._migrate_units_total = len(self._plan_units)
         self.phase = PHASE_MIGRATE
         # Observability for the slow ring: load skew + plan outcome per cycle.
         nonzero = {e: v for e, v in loads.items() if v > 0}

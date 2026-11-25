@@ -120,6 +120,7 @@ class _AsyncFlushWorker:
         stream = None
         pinned = None
         global_window = None
+        scatter_index = None
         total_n = self.runtime.controller.num_experts
         local_n = total_n // self.ep_size
         start = self.ep_rank * local_n
@@ -128,6 +129,21 @@ class _AsyncFlushWorker:
 
         def to_global(rows_per_layer):
             return [pad_head + layer_rows + pad_tail for layer_rows in rows_per_layer]
+
+        def live_scatter_index():
+            """Local slot -> LOGICAL expert under the live placement mirror;
+            falls back to the linear baseline identity for foreign slots."""
+            table = self.runtime.controller.placement.get(self.ep_rank)
+            if table is None:
+                return None
+            residents = table.residents()
+            if len(residents) < local_n:
+                return None
+            index = []
+            for slot in range(local_n):
+                e = residents[slot]
+                index.append(start + slot if e is None else e)
+            return index
 
         while not self._stop.is_set():
             try:
@@ -149,11 +165,23 @@ class _AsyncFlushWorker:
                             payload.shape[0], payload.shape[1], consistency["total_n"],
                             dtype=payload.dtype, device=payload.device,
                         )
+                    scatter_index = live_scatter_index()
                     with torch.npu.stream(stream):
                         global_window.zero_()
-                        scatter_local_to_global(
-                            global_window, payload, consistency["start"]
-                        )
+                        if scatter_index is None:
+                            scatter_local_to_global(
+                                global_window, payload, consistency["start"]
+                            )
+                        else:
+                            # Scatter each local slot's counts to its LIVE
+                            # logical expert column so the all_reduce sums
+                            # per-LOGICAL-expert load regardless of placement.
+                            columns = torch.as_tensor(
+                                scatter_index, dtype=torch.long, device=payload.device
+                            )
+                            global_window.index_copy_(
+                                2, columns, payload
+                            )
                         self._dist.all_reduce(global_window, group=consistency["group"])
                         if pinned is None or pinned.shape != global_window.shape:
                             pinned = torch.empty(
@@ -286,6 +314,27 @@ class MpEplbDriver:
         event.record()
         self._worker.submit_step(stacked, event)
 
+    def _rebuild_routing_remap(self) -> None:
+        """Refresh log2phy (logical -> physical rank*local+slot) from the live
+        placement mirror; the identity regions need no rewrite, so only moved
+        experts produce changed values. Device value update: graph-stable."""
+        remap = getattr(self, "_routing_remap", None)
+        if remap is None:
+            return
+        controller = self.runtime.controller
+        local_n = controller.num_experts // self.ep_size
+        updates = []
+        for rank, table in controller.placement.items():
+            for slot, expert in enumerate(table.residents()):
+                if expert is not None:
+                    updates.append((expert, rank * local_n + slot))
+        if updates:
+            logical = torch.tensor([e for e, _ in updates], dtype=torch.int64,
+                                   device=remap.device)
+            physical = torch.tensor([p for _, p in updates], dtype=torch.int64,
+                                    device=remap.device)
+            remap[logical] = physical
+
     def _drain_device_commits(self) -> None:
         executor = self.runtime.controller.executor
         if not executor.pending_device_commits():
@@ -307,6 +356,15 @@ class MpEplbDriver:
                 self._install_event = torch.npu.Event()
             self._install_event.record()
             before_issue(self._install_event)
+        # Flip the routing remap ONLY when the whole cycle's installs have
+        # landed AND the controller left the migrate phase — pointing tokens
+        # at a new slot before every layer holds the bytes would compute with
+        # stale experts on the not-yet-migrated layers.
+        if (
+            not executor.pending_device_commits()
+            and getattr(self.runtime.controller, "phase", None) != "migrate"
+        ):
+            self._rebuild_routing_remap()
 
     def _flush_ring(self) -> None:
         ring = self._ring
@@ -489,11 +547,13 @@ def create_mp_eplb_driver(model_runner):
     layers = {}
     local_to_global: dict[int, list[int]] = {}  # bank slot order -> global id
     module_quant_types: dict[int, dict | None] = {}
+    routed_modules = []
     ep_size = ep_rank = None
     for name, module in model_runner.model.named_modules():
         weights = getattr(module, "vq2a8_weights", None)
         if weights is None:
             continue
+        routed_modules.append(module)
         parts = name.split(".")
         try:
             layer_idx = int(parts[parts.index("layers") + 1])
@@ -652,4 +712,18 @@ def create_mp_eplb_driver(model_runner):
     )
     if not plan_only:
         driver._worker.enable_global_window_consistency(ep_group)
+        # Routing remap (#5 wiring via the existing v1 log2phy hook): tokens
+        # for a migrated expert are re-addressed to its new (rank, slot) by
+        # `topk_ids = log2phy[topk_ids]` in AscendRoutedExperts. One shared
+        # identity-initialized device tensor per model; the driver refreshes
+        # its values from the placement mirror after each drained cycle.
+        device = next(iter(layers.values())).device
+        remap = torch.arange(local_n * ep_size, dtype=torch.int64, device=device)
+        for module in routed_modules:
+            module.log2phy = remap
+        driver._routing_remap = remap
+        logger.warning(
+            "[mp-eplb] routing remap armed: log2phy attached to %d MoE module(s) "
+            "(identity until the first migrated cycle commits)", len(routed_modules),
+        )
     return driver

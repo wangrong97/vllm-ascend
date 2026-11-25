@@ -111,6 +111,18 @@ class BankSlotTable:
         found = self.slot_of(expert)
         return found[0] if found else None
 
+    def resident_of_slot(self, slot: int) -> int | None:
+        """Global expert occupying bank ``slot`` (both projections agree)."""
+        for qtype in QUANT_TYPES:
+            e = self.slots[("w13", qtype)][slot]
+            if e != EMPTY_SLOT:
+                return e
+        return None
+
+    def residents(self) -> list[int | None]:
+        """Per-slot residents (None where vacant); length = bank capacity."""
+        return [self.resident_of_slot(i) for i in range(len(self.slot_types))]
+
     def vacant(self, slot: int) -> bool:
         """A bank slot is free iff BOTH projections' tables are empty there."""
         return all(
@@ -158,11 +170,16 @@ class BankSlotTable:
         return q2, self.slots[("w2", q2)]
 
     def swap(self, qtype: str, slot: int, incoming_expert: int) -> int:
-        """Replace the expert at ``slot`` with ``incoming_expert`` (both
+        """Exchange the expert at ``slot`` with ``incoming_expert`` (both
         projections, per-projection typing); returns the swapped-out expert.
 
-        Byte compatibility: the packed slot's w2 region is sized by the
-        OUTGOING expert's w2 type, so the incoming expert must share it —
+        When the incoming expert already lives on this rank (same-rank swap),
+        ONE call performs the full exchange — the outgoing expert lands in
+        the incoming's previous slot. Cross-rank swaps call this once per
+        endpoint (the incoming is foreign there, prior home is None).
+
+        Byte compatibility: a packed slot's regions are sized by its baseline
+        type pair, so the incoming expert must share the outgoing's types —
         mismatched pairs raise and the migrator records the move as skipped."""
         old = self.slots[("w13", qtype)][slot]
         if old == EMPTY_SLOT:
@@ -173,8 +190,16 @@ class BankSlotTable:
                 f"swap byte-incompatible: w2 type of {incoming_expert} "
                 f"({self.type_of['w2'][incoming_expert]}) != slot's ({q2_old})."
             )
+        # Resolve the incoming's prior home BEFORE mutating (slot_of would
+        # otherwise find the freshly written copy first).
+        prior = self.slot_of(incoming_expert, "w13")
+        prior_w2 = self._w2_home(incoming_expert, prior[1]) if prior is not None else None
         self.slots[("w13", qtype)][slot] = incoming_expert
         w2_table[slot] = incoming_expert
+        if prior is not None and prior != (qtype, slot) and prior_w2 is not None:
+            q_prior, idx_prior = prior
+            self.slots[("w13", q_prior)][idx_prior] = old
+            prior_w2[1][idx_prior] = old
         return old
 
     def fill(self, qtype: str, slot: int, expert: int) -> None:

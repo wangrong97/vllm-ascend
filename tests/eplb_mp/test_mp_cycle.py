@@ -971,3 +971,54 @@ class TestByteCompatGate:
         executor.issue(ops, layer=0)
         executor.commit_layer(0)
         assert placement[1].slot_of(0) is not None
+
+
+class TestUnitsApplyToAllLayers:
+    """A move must execute on EVERY layer (mirror and routing are model-wide)."""
+
+    def test_cycle_units_cover_all_layers_per_move(self):
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"n_stage": 64}}),
+            num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=3,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 4}, 1: {0: 4}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.phase != "heat"
+        moves = {m.expert_id for _l, ms in controller._plan_units for m in ms}
+        assert moves  # at least one move planned
+        for expert in moves:
+            layers_hit = [l for l, ms in controller._plan_units
+                          if any(m.expert_id == expert for m in ms)]
+            assert sorted(layers_hit) == [0, 1, 2]  # every layer executes it
+
+
+class TestRoutingRemapRebuild:
+    def test_rebuild_from_swapped_mirror(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import MpEplbDriver
+
+        quant = {kind: {e: ("vq2" if e < 8 else "mxfp4") for e in range(16)}
+                 for kind in ("w13", "w2")}
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic"}),
+            num_experts=16, ep_size=2, ep_rank=0, quant_types=quant, num_layers=2,
+        )
+        remap = torch.arange(16, dtype=torch.int64)
+        driver = object.__new__(MpEplbDriver)
+        driver.runtime = types.SimpleNamespace(controller=controller)
+        driver._routing_remap = remap
+        driver.ep_size = 2
+        driver.ep_rank = 0
+        # Same-type swap within rank0: expert 1 (slot1) <-> expert 3 (slot3).
+        # The migrator swaps BOTH endpoints (one table call each).
+        controller.placement[0].swap("vq2", 1, 3)   # slot1: 1 -> 3
+        controller.placement[0].swap("vq2", 3, 1)   # slot3: 3 -> 1
+        driver._rebuild_routing_remap()
+        assert remap[3].item() == 0 * 8 + 1   # expert 3 now at rank0 slot1
+        assert remap[1].item() == 0 * 8 + 3   # expert 1 now at rank0 slot3
+        assert remap[0].item() == 0           # untouched stays identity
+        assert remap[9].item() == 9           # foreign-rank expert untouched
