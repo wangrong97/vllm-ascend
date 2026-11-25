@@ -498,7 +498,7 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
 | 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
 | 4 | w2 类型映射 | `_global_quant_types` 将 w2 强制镜像 w13(BankSlotTable 两投影同类型假设,真实混精权重 w13/w2 mxfp4 集合不同) | 仅影响 plan_only 成本估计;真实迁移前需 per-projection 类型表 |
-| 5 | dispatcher 非线性 `expert_map` 构造(设计 2.6-3) | `BankSlotTable.device_index()` 已产出三表,dispatcher 侧接线待做 | 与上游 EPLB 的 expert_map 通路合流 |
+| 5 | dispatcher 非线性路由 | **bring-up 形态已接线(2026-11-25)**:复用 v1 `log2phy` 钩子——driver 在 D 侧每个 MoE 模块挂共享恒等张量,迁移周期完全落位后(pending==0 且离开 migrate 相)按存活 mirror 重建值,`topk_ids=log2phy[topk_ids]` 把迁移专家的 token 重定址到新 (rank,slot);图捕获安全(值更新);P 侧无 driver 保持线性 | 待 8 卡 PD 实测对话正确性;combine 侧 expert_map 语义未动(assist 驱动,观察项) |
 | 6 | 快环 `SplitTable` 查表插入 routed_experts 路由后 | 算法与单测完成,管线插入待接 | 依赖 #1/#5 |
 | 7 | EP dispatch 路径 validity 失败 | `npu_moe_distribute_dispatch_v2` 路径 43/43 失败(identity 路由直测 PASS;e5e295a1b 已知未解,根因锁定 dispatch 输出) | 影响 dispatch 形态,all2all 形态不受阻 |
 | 8 | model_runner.py:850 注释过时 | flush 注释仍称"含 EP-group all_gather"——异步 driver 已无集合操作 | 文案清理(行为正确) |
