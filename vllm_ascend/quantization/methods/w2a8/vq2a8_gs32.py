@@ -139,6 +139,13 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         layer.vq2a8_ep_size = placement.ep_size
         layer.vq2a8_ep_rank = placement.ep_rank
         layer.vq2a8_local_global_expert_ids = placement.global_ids
+        # Ground-truth per-layer/per-projection type table (global keys) used
+        # by the MP-EPLB migration byte geometry — the packed bank is built
+        # from this exact inventory, so it can never drift from experts.json.
+        layer.vq2a8_quant_types = {
+            projection: dict(self.layer_spec.quant_types[kind])
+            for projection, kind in (("w13", "gate_up"), ("w2", "down"))
+        }
         layer.vq2a8_local_expert_ids = placement.local_ids
         layer.vq2a8_expert_start = placement.expert_start
         layer.vq2a8_num_experts = placement.num_local_experts

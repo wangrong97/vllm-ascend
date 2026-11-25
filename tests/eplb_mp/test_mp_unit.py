@@ -99,21 +99,25 @@ def _quant_types(experts_vq2):
 
 class TestPlacement:
     def test_linear_baseline_capacity_and_spares(self):
-        # rank0 owns experts 0..3 (all vq2 with this typing); its mxfp4 bank
-        # exists only as spare capacity.
+        # rank0 owns experts 0..3 (all vq2 with this typing); bank-aligned
+        # tables span the full slot range, mxfp4 exists only as spare tails.
         table = build_linear_baseline(8, 2, 0, _quant_types({0, 1, 2, 3}), {"vq2": 2, "mxfp4": 2})
         assert table.active("w13", "vq2") == [0, 1, 2, 3]
         assert table.active("w13", "mxfp4") == []
-        assert table.slots[("w13", "vq2")] == [0, 1, 2, 3, EMPTY_SLOT, EMPTY_SLOT]
-        assert table.slots[("w13", "mxfp4")] == [EMPTY_SLOT, EMPTY_SLOT]
+        assert table.slots[("w13", "vq2")] == [0, 1, 2, 3, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT]
+        assert table.slots[("w13", "mxfp4")] == [EMPTY_SLOT] * 8
+        assert table.slot_types[:4] == [("vq2", "vq2")] * 4
+        assert sorted(table.slot_types[4:]) == [("mxfp4", "mxfp4"), ("mxfp4", "mxfp4"),
+                                                ("vq2", "vq2"), ("vq2", "vq2")]
 
     def test_fill_evict_roundtrip(self):
-        # rank1 owns 4..7 (all mxfp4); its vq2 bank is spare-only, so a vq2
-        # replica of expert 0 lands in the first spare slot (index 0).
+        # rank1 owns 4..7 (all mxfp4) at bank indices 0..3; the first
+        # symmetric (vq2,vq2) spare slot is index 4 (slot-pair model).
         table = build_linear_baseline(8, 2, 1, _quant_types({0, 1, 2, 3}), {"vq2": 2, "mxfp4": 2})
-        table.fill("vq2", 0, 0)
-        assert table.slot_of(0) == ("vq2", 0)
-        table.evict("vq2", 0, 0)
+        assert table.free_slots("vq2")[0] == 4
+        table.fill("vq2", 4, 0)
+        assert table.slot_of(0) == ("vq2", 4)
+        table.evict("vq2", 4, 0)
         assert table.slot_of(0) is None
 
     def test_fill_rejects_occupied_slot(self):
@@ -123,15 +127,35 @@ class TestPlacement:
 
     def test_swap_returns_outgoing(self):
         table = build_linear_baseline(8, 2, 0, _quant_types({0, 1, 2, 3}), {"vq2": 0, "mxfp4": 0})
-        outgoing = table.swap("vq2", 1, 6)
+        outgoing = table.swap("vq2", 1, 2)  # same w13/w2 pool types
         assert outgoing == 1
-        assert table.slots[("w13", "vq2")][1] == 6
-        assert table.slots[("w2", "vq2")][1] == 6
+        assert table.slots[("w13", "vq2")][1] == 2
+        assert table.slots[("w2", "vq2")][1] == 2
+        # w2-incompatible incoming is rejected (byte geometry, bug G).
+        with pytest.raises(ValueError, match="byte-incompatible"):
+            table.swap("vq2", 1, 6)
+
+    def test_swap_asymmetric_per_projection_typing(self):
+        # Experts 2 and 5: w13=vq2 but w2=mxfp4 (type pair (vq2, mxfp4)) —
+        # swap must update the w2/mxfp4 table at the same bank index.
+        quant = {
+            "w13": {e: ("vq2" if e < 4 else "mxfp4") for e in range(8)},
+            "w2": {e: ("mxfp4" if e in (2, 5) else "vq2") for e in range(8)},
+        }
+        table = build_linear_baseline(8, 2, 0, quant, {"vq2": 0, "mxfp4": 0})
+        # Bank-aligned: expert 2 (w13=vq2, w2=mxfp4) sits at index 2 in BOTH
+        # of its own-type tables; expert 5 shares the type pair and swaps in.
+        assert table.slots[("w13", "vq2")][2] == 2
+        assert table.slots[("w2", "mxfp4")][2] == 2
+        outgoing = table.swap("vq2", 2, 5)
+        assert outgoing == 2
+        assert table.slots[("w13", "vq2")][2] == 5
+        assert table.slots[("w2", "mxfp4")][2] == 5  # own w2 table, same index
 
     def test_device_index_and_bytes(self):
         table = build_linear_baseline(8, 2, 0, _quant_types({0, 1, 2, 3}), {"vq2": 1, "mxfp4": 1})
         expert_ids, logical, mask = table.device_index("vq2")
-        assert expert_ids == [0, 1, 2, 3, EMPTY_SLOT]
+        assert expert_ids == [0, 1, 2, 3, EMPTY_SLOT, EMPTY_SLOT]
         assert logical[0] == 0 and mask[0] and not mask[7]
         nbytes = lambda e, q: 10 if q == "vq2" else 19  # noqa: E731
         assert table.bytes_used(nbytes) == 4 * 10

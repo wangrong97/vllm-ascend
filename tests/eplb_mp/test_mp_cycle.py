@@ -117,10 +117,10 @@ class TestCommitProtocol:
         split.add_replica(0, 0)
         executor = MigrationExecutor(placement, {0: split}, InMemoryCommBackend())
         moves = [
-            # fill expert 0 (rank0 primary) onto rank1's first spare vq2 slot
-            # (rank1 vq2 bank = [4, 5, EMPTY, EMPTY] -> slot 2)
+            # fill expert 0 (rank0 primary) onto rank1's first symmetric vq2
+            # spare (bank-aligned: experts 4..7 own indices 0..3, spares 4+)
             type("M", (), {"kind": MOVE_FILL, "expert_id": 0, "quant_type": "vq2",
-                           "src_rank": 0, "src_slot": 0, "dst_rank": 1, "dst_slot": 2,
+                           "src_rank": 0, "src_slot": 0, "dst_rank": 1, "dst_slot": 4,
                            "evicted_expert": None})(),
             # swap expert 1 (rank0 slot 1) with expert 5 (rank1 slot 1), both vq2
             type("M", (), {"kind": MOVE_SWAP, "expert_id": 1, "quant_type": "vq2",
@@ -133,7 +133,7 @@ class TestCommitProtocol:
         assert executor.state == MoveStage.TRANSFERRING
         result = executor.commit_layer(0)
         assert len(result.applied) == 2 and not result.skipped
-        assert placement[1].slot_of(0) == ("vq2", 2)  # replica landed
+        assert placement[1].slot_of(0) == ("vq2", 4)  # replica landed
         assert placement[1].slot_of(1) is not None  # swap incoming
         assert placement[0].slot_of(5) is not None  # swap peer
         # split table follows: expert 0 is replicated (both ranks), expert 1
@@ -321,7 +321,7 @@ class TestFullFFNRuntimeWiring:
         # Host mirror as the driver/controller build it (linear baseline, rank 0).
         quant = {kind: {e: "vq2" for e in range(8)} for kind in ("w13", "w2")}
         placement = build_linear_baseline(8, 2, 0, quant, {"vq2": 4, "mxfp4": 4})
-        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _l, _p: "vq2")
         slicer = FullFFNBankSlicer(lambda _layer: bank, lambda _rank: placement, lambda _layer: layout)
         op = P2POp(kind="send", peer_rank=0, expert_id=1, quant_type="vq2", projection="w13", field="packed_zn")
         descriptors = slicer.send_slices(0, [op], rank=0)
@@ -334,7 +334,7 @@ class TestFullFFNRuntimeWiring:
         from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout, FullFFNStaging
 
         weights, bank = self._bank_and_weights()
-        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _l, _p: "vq2")
         offsets = layout.offsets["gate"]
         slot = 0  # occupied live slot
         source = bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]].clone()
@@ -395,7 +395,7 @@ class TestStagingCapacityAndInstall:
         options = get_mp_eplb_options({"eplb": "dynamic"})
         placement = _placement(spare=(2, 2))
         executor = MigrationExecutor(placement, {}, InMemoryCommBackend())
-        moves = [self._fill_move(0, 1, 2), self._fill_move(1, 1, 3)]
+        moves = [self._fill_move(0, 1, 4), self._fill_move(1, 1, 5)]
         # One FILL needs 2 full-bundle entries (one per projection);
         # capacity 2 fits exactly one move, the second is skipped whole.
         ops = executor.prepare_layer(0, moves, staging_capacity=2)
@@ -420,7 +420,7 @@ class TestStagingCapacityAndInstall:
             device_index_writer=lambda rank, qtype=None: index_syncs.append((rank, qtype)),
         )
         # Two layers' moves committed from the "background" thread side.
-        for layer, slot in ((0, 2), (1, 3)):
+        for layer, slot in ((0, 4), (1, 5)):
             ops = executor.prepare_layer(layer, [self._fill_move(0, 1, slot)], staging_capacity=4)
             executor.issue(ops, layer=layer)
             executor.commit_layer(layer)
@@ -434,9 +434,9 @@ class TestStagingCapacityAndInstall:
         assert executor.drain_device_commits(max_layers=1) == 1
         assert [c[0] for c in calls] == [0, 1]
         assert executor.pending_device_commits() == 0
-        move, projection, entry = calls[0][1][0]
+        move, projection, entry, generation = calls[0][1][0]
         assert move.expert_id == 0 and projection in ("w13", "w2")
-        assert isinstance(entry, int)  # single full-bundle entry index
+        assert isinstance(entry, int) and generation is None  # in-memory backend
 
 
 class TestDeviceResidentRing:
@@ -618,7 +618,7 @@ class TestRealMigrationP1Install:
 
         weights = _make_weights()
         bank = weights.full_ffn_bank
-        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _l, _p: "vq2")
         controller = MPEplbController(
             get_mp_eplb_options({"eplb": "dynamic"}),
             num_experts=8, ep_size=2, ep_rank=0,
@@ -654,7 +654,7 @@ class TestRealMigrationP1Install:
         staging.slot(0, 1)["weight"].fill_(44)
         staging.slot(0, 1)["table"].fill_(55)
         staging.slot(0, 1)["row_scale"].fill_(66)
-        runtime._install_moves(0, [(move, "w13", 0), (move, "w2", 1)])
+        runtime._install_moves(0, [(move, "w13", 0, None), (move, "w2", 1, None)])
         slot = 2
         g0, g1 = layout.offsets["gate"][slot], layout.offsets["gate"][slot + 1]
         assert bool((bank["fields"]["gate_weight"][g0:g1] == 11).all())
@@ -672,7 +672,7 @@ class TestRealMigrationP1Install:
             src_rank=0, src_slot=1, dst_rank=1, dst_slot=0, evicted_expert=7,
         )
         staging.slot(0, 0)["weight"].fill_(99)
-        runtime._install_moves(0, [(move, "w13", 0)])
+        runtime._install_moves(0, [(move, "w13", 0, None)])
         # My rank is src (0): the incoming evicted expert lands in src_slot 1.
         g0, g1 = layout.offsets["gate"][1], layout.offsets["gate"][2]
         assert bool((bank["fields"]["gate_weight"][g0:g1] == 99).all())
@@ -687,7 +687,7 @@ class TestLayoutMatchesBankPacking:
 
         weights, bank = _make_weights(), None
         bank = weights.full_ffn_bank
-        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _local: "vq2")
+        layout = FullFFNBankLayout(weights.specs, bank["expert_ids"], lambda _l, _p: "vq2")
         quant = {kind: {e: "vq2" for e in range(8)} for kind in ("w13", "w2")}
         placement = build_linear_baseline(8, 2, 0, quant, {"vq2": 4, "mxfp4": 4})
         slicer = FullFFNBankSlicer(
@@ -812,3 +812,162 @@ class TestIssueFailureRecovers:
             "src_rank": 0, "src_slot": expert, "dst_rank": dst_rank,
             "dst_slot": dst_slot, "evicted_expert": None,
         })()
+
+
+class TestGlobalWindowConsistency:
+    """Round-3 blocker fix: all_reduced global windows -> identical plans."""
+
+    def test_scatter_local_to_global_places_columns(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import scatter_local_to_global
+
+        gw = torch.zeros(2, 2, 8, dtype=torch.int64)
+        local = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.int64)  # [steps, layers, 2]
+        scatter_local_to_global(gw, local, start=4)
+        assert gw[0, 0].tolist() == [0, 0, 0, 0, 1, 2, 0, 0]
+        assert gw[1, 0].tolist() == [0, 0, 0, 0, 3, 4, 0, 0]
+        # Simulate two ranks' scatters summing (what all_reduce produces).
+        scatter_local_to_global(gw, torch.ones(2, 1, 4, dtype=torch.int64), start=0)
+        assert gw[0, 0].tolist() == [1, 1, 1, 1, 1, 2, 0, 0]
+
+    def test_same_global_window_yields_identical_plans(self):
+        """Two controllers (rank views) fed the SAME global rows must produce
+        identical move plans — the property the all_reduce guarantees."""
+        global_rows = [
+            [{0: 6, 1: 6, 8: 2, 9: 2}, {0: 6, 1: 6, 8: 2, 9: 2}],  # hot 0/1
+        ]
+
+        def plan_on_rank(ep_rank):
+            quant16 = {kind: {e: ("vq2" if e < 8 else "mxfp4") for e in range(16)}
+                       for kind in ("w13", "w2")}
+            controller = MPEplbController(
+                get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"n_stage": 64}}),
+                num_experts=16, ep_size=2, ep_rank=ep_rank,
+                quant_types=quant16, num_layers=2,
+            )
+            controller.bind_geometry(hidden=256, moe_intermediate=128)
+            for rows in global_rows * controller._heat_steps():
+                controller.record_step(
+                    {e: {l: c for l, c in enumerate(layer)} for e, layer in
+                     ((e, [rows_l.get(e, 0) for rows_l in rows]) for e in rows[0])}
+                )
+                controller.on_step_begin()
+                controller.on_step_end()
+            moves = []
+            while controller.phase == "migrate":
+                controller.on_step_begin()  # prepares this rank's ops
+                moves.append([
+                    (m.kind, m.expert_id, m.src_rank, m.src_slot, m.dst_rank, m.dst_slot)
+                    for layer in controller._plan_moves_by_layer.values() for m in layer
+                ])
+                controller.on_step_end()
+            return controller.cycle_count, moves
+
+        count0, moves0 = plan_on_rank(0)
+        count1, moves1 = plan_on_rank(1)
+        assert count0 == count1 == 1
+        assert moves0 == moves1  # identical global plan on both ranks
+
+
+class TestSwapOpsPairing:
+    """Bring-up bug D regression: swap ops must pair sender<->receiver on
+    BOTH sides for BOTH experts (dst must recv expert_id too)."""
+
+    def test_swap_ops_symmetric_per_rank(self):
+        def fill(expert, src, sslot, dst, dslot, evicted):
+            return type("M", (), {
+                "kind": "swap", "expert_id": expert, "quant_type": "vq2",
+                "src_rank": src, "src_slot": sslot, "dst_rank": dst,
+                "dst_slot": dslot, "evicted_expert": evicted,
+            })()
+
+        move = fill(1, 0, 1, 1, 2, 5)  # expert 1: rank0 -> rank1; evicted 5 back
+        ops_by_rank = {}
+        for rank in (0, 1):
+            executor = MigrationExecutor(_placement(), {}, InMemoryCommBackend(), rank=rank)
+            ops = executor.prepare_layer(0, [move], staging_capacity=8)
+            ops_by_rank[rank] = [
+                (op.kind, op.peer_rank, op.expert_id) for op in ops if op.field == "packed_zn"
+            ]
+        # Per field there are 4 ops total: send/recv of expert 1 and of 5.
+        sends = {r: [o for o in ops if o[0] == "send"] for r, ops in ops_by_rank.items()}
+        recvs = {r: [o for o in ops if o[0] == "recv"] for r, ops in ops_by_rank.items()}
+        # Two ops per field name (w13 + w2 projections).
+        assert sorted(sends[0]) == [("send", 1, 1)] * 2   # rank0 sends expert_id
+        assert sorted(sends[1]) == [("send", 0, 5)] * 2   # rank1 sends evicted
+        assert sorted(recvs[0]) == [("recv", 1, 5)] * 2   # rank0 recvs evicted
+        assert sorted(recvs[1]) == [("recv", 0, 1)] * 2   # rank1 recvs expert_id
+        # Every send on one side matches a recv of the same expert on the peer.
+        for _kind, peer, expert in sends[0] + sends[1]:
+            mirror = recvs[peer]
+            assert expert in [e for _k, _p, e in mirror]
+
+
+class TestAsymmetricMixedPrecisionLayout:
+    """Bug F regression: w13/w2 mxfp4 sets differ; byte geometry must be
+    per-projection."""
+
+    def _layout(self):
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout
+        from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_format import GS32ProjectionSpec
+
+        specs = {"gate_up": GS32ProjectionSpec(128, 256), "down": GS32ProjectionSpec(64, 64)}
+        experts = (0, 1, 2, 3)
+        # Expert 2: w13=vq2 but w2=mxfp4 (asymmetric, like the real checkpoint).
+        types = {
+            "w13": {0: "vq2", 1: "vq2", 2: "vq2", 3: "mxfp4"},
+            "w2": {0: "vq2", 1: "vq2", 2: "mxfp4", 3: "mxfp4"},
+        }
+        layout = FullFFNBankLayout(specs, experts, lambda l, p: types[p][l], global_ids=(4, 5, 6, 7))
+        return layout, types
+
+    def test_offsets_use_per_projection_types(self):
+        layout, _ = self._layout()
+        # gate_up: rows*cols/4 for vq2 (=8192), /2 for mxfp4 (=16384)
+        assert layout.offsets["gate"] == [0, 8192, 16384, 24576, 40960]
+        # down: expert 2 is w2=mxfp4 -> 64*64/2 = 2048 (not the vq2 1024).
+        assert layout.offsets["down"] == [0, 1024, 2048, 4096, 6144]
+
+    def test_arriving_shape_uses_experts_own_w2_type(self):
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankSlicer
+        from vllm_ascend.eplb.mp.migrator import P2POp
+
+        layout, _ = self._layout()
+        bank = types.SimpleNamespace(fields={"gate_weight": torch.zeros(1, dtype=torch.uint8)})
+        slicer = FullFFNBankSlicer(lambda _l: bank, lambda _r: None, lambda _l: layout)
+        # Recv of global expert 6 (local 2): w2 type is mxfp4 even though the
+        # move's pool type (w13) is vq2.
+        op = P2POp(kind="recv", peer_rank=0, expert_id=6, quant_type="vq2",
+                   projection="w2", field="mxfp4_weight")
+        (shape,) = slicer.recv_shapes(0, [op])
+        assert shape["weight_bytes"] == layout.slot_bytes["down"]["mxfp4"] == 2048
+        assert shape["table_bytes"] == layout.table_bytes["down"]
+
+
+class TestByteCompatGate:
+    """Per-layer packed types differ (43 distinct sets): moves whose arriving
+    expert sizes mismatch the slot's packed regions are skipped at prepare."""
+
+    def test_incompatible_move_skipped_at_prepare(self):
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        placement = _placement(spare=(2, 2))
+        # Layer 0: expert 0 (vq2) fits its own slot; layer 1 declares it
+        # mxfp4 so the arriving sizes mismatch the vq2-packed slot.
+        allowed = {0}
+
+        def compat(layer, move):
+            return layer in allowed
+
+        executor = MigrationExecutor(placement, {}, InMemoryCommBackend(), compat_checker=compat)
+        move = type("M", (), {
+            "kind": MOVE_FILL, "expert_id": 0, "quant_type": "vq2",
+            "src_rank": 0, "src_slot": 0, "dst_rank": 1, "dst_slot": 4,
+            "evicted_expert": None,
+        })()
+        ops = executor.prepare_layer(1, [move], staging_capacity=8)
+        assert ops == [] and executor.pending_device_commits() == 0  # dropped whole
+        executor.commit_layer(1)  # close the empty transfer
+        ops = executor.prepare_layer(0, [move], staging_capacity=8)
+        assert ops  # compatible layer proceeds normally
+        executor.issue(ops, layer=0)
+        executor.commit_layer(0)
+        assert placement[1].slot_of(0) is not None

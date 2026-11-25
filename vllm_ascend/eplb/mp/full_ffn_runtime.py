@@ -47,21 +47,29 @@ class FullFFNBankLayout:
     specs plus the per-slot quant type (driver's global quant map).
     """
 
-    def __init__(self, specs, expert_ids, quant_of):
-        """``quant_of(local_expert_id)`` -> ``"vq2" | "mxfp4"`` (w13 type)."""
+    def __init__(self, specs, expert_ids, quant_of, global_ids=None):
+        """``quant_of(local_expert_id, projection)`` -> ``"vq2" | "mxfp4"``.
+
+        Types are per-projection (bring-up bug F): w13/w2 mxfp4 sets differ in
+        real mixed checkpoints. ``global_ids`` (bank slot order) enables
+        ``quant_of_global`` for sizing recv buffers by the arriving expert."""
         from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_full_ffn_layout import SCALE_GROUP
 
         self.experts = list(expert_ids)
+        self._quant_of = quant_of
         self.offsets: dict[str, list[int]] = {}
         self.rows: dict[str, int] = {}
         self.table_bytes: dict[str, int] = {}
         self.slot_bytes: dict[str, dict[str, int]] = {}
-        for kind, native in (("gate_up", "gate"), ("down", "down")):
+        self._global_of = {g: i for i, g in enumerate(global_ids or [])}
+        for kind, native, projection in (
+            ("gate_up", "gate", "w13"), ("down", "down", "w2"),
+        ):
             spec = specs[kind]
             rows, columns = spec.rows, spec.columns
             offsets = [0]
             for local in self.experts:
-                quant = quant_of(local)
+                quant = quant_of(local, projection)
                 offsets.append(offsets[-1] + rows * columns // (2 if quant == "mxfp4" else 4))
             self.offsets[native] = offsets
             self.rows[kind] = rows
@@ -71,17 +79,33 @@ class FullFFNBankLayout:
                 for quant in ("vq2", "mxfp4")
             }
 
+    def slot_size(self, native: str, slot: int) -> int:
+        """Packed byte size of one slot's weight region (baseline types)."""
+        offsets = self.offsets[native]
+        return offsets[slot + 1] - offsets[slot]
+
+    def quant_of_global(self, global_id: int, projection: str, fallback: str = "vq2") -> str:
+        """Arriving expert's per-projection type (pool type as fallback)."""
+        local = self._global_of.get(global_id)
+        if local is None:
+            return fallback
+        return self._quant_of(local, projection)
+
 
 class FullFFNBankSlicer:
     """Resolve migration ops into packed bank slice descriptors."""
 
-    def __init__(self, bank_getter, placement_for_rank, layout_getter):
+    def __init__(self, bank_getter, placement_for_rank, layout_getter, type_getter=None):
         """``bank_getter(layer)`` -> packed bank dict; ``placement_for_rank(rank)``
         -> the host :class:`BankSlotTable` mirror used to locate source slots;
-        ``layout_getter(layer)`` -> :class:`FullFFNBankLayout` byte geometry."""
+        ``layout_getter(layer)`` -> :class:`FullFFNBankLayout` byte geometry;
+        ``type_getter(layer, global_id, projection, fallback)`` -> the GLOBAL
+        per-layer type of an arriving foreign expert (bug I: pool-type
+        fallback mis-sized asymmetric w2 recv buffers -> 107001)."""
         self._bank_getter = bank_getter
         self._placement_for_rank = placement_for_rank
         self._layout_getter = layout_getter
+        self._type_getter = type_getter
 
     def send_slices(self, layer: int, ops: list[P2POp], rank: int):
         """Outgoing byte ranges for ``expert_id`` resident on ``rank``."""
@@ -101,14 +125,15 @@ class FullFFNBankSlicer:
         return descriptors
 
     def recv_shapes(self, layer: int, ops: list[P2POp]):
-        """Shape/allocinfo descriptors for staging buffers (one per op)."""
+        """Shape/allocinfo descriptors for staging buffers (one per op),
+        sized by each arriving expert's per-projection type (bug F)."""
         layout = self._layout_getter(layer)
         descriptors = []
         for op in ops:
             member = _FIELD_TO_MEMBER.get(op.field)
             if member is None:
                 continue
-            descriptors.append(self._shape(layout, op.projection, member, op.quant_type))
+            descriptors.append(self._arriving_shape(layout, op, layer))
         return descriptors
 
     def bank_device(self, layer: int):
@@ -144,6 +169,17 @@ class FullFFNBankSlicer:
             shape["weight_bytes"] = layout.slot_bytes[native][quant_type]
         return shape
 
+    def _arriving_shape(self, layout, op, layer: int | None = None):
+        """Merged bundle shape sized by the arriving expert's own type."""
+        shape = self._shape(layout, op.projection, "weight", op.quant_type)
+        native = PROJECTION_TO_NATIVE[op.projection]
+        if self._type_getter is not None and layer is not None:
+            arriving_type = self._type_getter(layer, op.expert_id, op.projection, op.quant_type)
+        else:
+            arriving_type = layout.quant_of_global(op.expert_id, op.projection, fallback=op.quant_type)
+        shape["weight_bytes"] = layout.slot_bytes[native][arriving_type]
+        return shape
+
 
 class FullFFNStaging:
     """Staging bundles for incoming expert bytes, shared across layers.
@@ -160,6 +196,10 @@ class FullFFNStaging:
         self.num_stages = max(1, int(num_stages))
         self._pool: list[dict[str, torch.Tensor]] = []
         self._bound_shapes: list[dict] = []
+        # Pool generations (bug J): a grow rebind replaces buffers while the
+        # decode-stream drain may still hold pending installs from an older
+        # generation; installs pin the generation captured at commit time.
+        self._generations: list[list[dict[str, torch.Tensor]]] = []
 
     def bind_layer(self, layer: int, shapes, device):
         # ``layer`` is accepted for interface stability; the pool is shared.
@@ -191,13 +231,22 @@ class FullFFNStaging:
             }
             buffers.append(entry)
         self._pool = buffers * self.num_stages
+        self._generations.append(self._pool)
 
-    def slot(self, layer: int, staging_index: int):
-        return self._pool[staging_index % len(self._pool)] if self._pool else None
+    def current_generation(self) -> int:
+        return len(self._generations) - 1
 
-    def install(self, layer: int, staging_index: int, bank, layout, projection: str, slot: int):
+    def slot(self, layer: int, staging_index: int, generation: int | None = None):
+        pool = (
+            self._generations[generation] if generation is not None and self._generations
+            else self._pool
+        )
+        return pool[staging_index % len(pool)] if pool else None
+
+    def install(self, layer: int, staging_index: int, bank, layout, projection: str, slot: int,
+                generation: int | None = None):
         """P1: copy one staged bundle into its target packed slot."""
-        staged = self.slot(layer, staging_index)
+        staged = self.slot(layer, staging_index, generation)
         native = PROJECTION_TO_NATIVE[projection]
         offsets = layout.offsets[native]
         table = bank["fields"][f"{native}_table"]
@@ -207,9 +256,25 @@ class FullFFNStaging:
                 bank["fields"][f"{native}_row_scale"][slot].copy_(tensor)
             elif member == "weight":
                 target = bank["fields"][f"{native}_weight"]
-                target[offsets[slot] : offsets[slot + 1]].copy_(tensor)
+                dst = target[offsets[slot] : offsets[slot + 1]]
+                # Staging entries are sized by element-wise max across moves
+                # (grow-rebind), so the buffer may be LARGER than this slot's
+                # packed region: copy exactly the slot-sized prefix (bug K).
+                if tensor.numel() < dst.numel():
+                    raise ValueError(
+                        f"install underrun: layer={layer} proj={projection} slot={slot} "
+                        f"dst={dst.numel()} src={tensor.numel()}"
+                    )
+                dst.copy_(tensor[: dst.numel()])
             elif member == "table":
-                table[slot * table_bytes : (slot + 1) * table_bytes].copy_(tensor)
+                dst = table[slot * table_bytes : (slot + 1) * table_bytes]
+                if dst.numel() != tensor.numel():  # bring-up forensics (bug K)
+                    logger.error(
+                        "[mp-eplb] install size mismatch (table): layer=%s proj=%s slot=%d "
+                        "dst=%d src=%d table_bytes=%d",
+                        layer, projection, slot, dst.numel(), tensor.numel(), table_bytes,
+                    )
+                dst.copy_(tensor)
 
 
 class HCCLCommBackend(CommBackend):
@@ -241,6 +306,7 @@ class HCCLCommBackend(CommBackend):
         self._rank = rank
         self._stream = None
         self._done_event = None
+        self.last_generation = None  # staging pool generation of the last issue
 
     def _migration_stream(self, device):
         if self._stream is None:
@@ -270,6 +336,7 @@ class HCCLCommBackend(CommBackend):
             if op.kind == "recv" and _FIELD_TO_MEMBER.get(op.field) is not None
         ]
         self._ensure_staging_bound(layer, recv_ops)
+        self.last_generation = self._staging.current_generation()
         device = self._slicer.bank_device(layer)
         stream = self._migration_stream(device)
         p2p = []
@@ -381,17 +448,18 @@ class MPRuntime:
                     if resident_mask is not None:
                         resident_mask[expert] = True
 
-    def enable_real_migration(self, group, bank_getter, layout_getter) -> None:
+    def enable_real_migration(self, group, bank_getter, layout_getter, type_getter=None) -> None:
         """Swap the executor onto the HCCL backend + staging install path.
 
         ``bank_getter(layer)`` returns the packed full-FFN bank dict of that
-        local layer; ``layout_getter(layer)`` its :class:`FullFFNBankLayout`.
-        Called by the driver once per worker after the runtime is constructed
-        and the migration mode has passed its pre-flight checks.
+        local layer; ``layout_getter(layer)`` its :class:`FullFFNBankLayout`;
+        ``type_getter(layer, global_id, projection, fallback)`` resolves the
+        per-layer type of foreign arriving experts.
         """
         self._migration_staging = FullFFNStaging(self.controller.options.staging_buffers)
         slicer = FullFFNBankSlicer(
-            bank_getter, lambda rank: self.controller.placement[rank], layout_getter
+            bank_getter, lambda rank: self.controller.placement[rank], layout_getter,
+            type_getter=type_getter,
         )
         self._migration_layout_getter = layout_getter
         self.controller.executor.comm = HCCLCommBackend(
@@ -410,14 +478,24 @@ class MPRuntime:
         bank = weights.full_ffn_bank
         layout = layout_getter(layer)
         my_rank = self.controller.ep_rank
-        for move, projection, entry in install_plan:
+        for move, projection, entry, generation in install_plan:
             if move.dst_rank == my_rank:
-                target_slot = move.dst_slot  # arriving: move.expert_id
+                arriving, target_slot = move.expert_id, move.dst_slot
             elif move.kind == MOVE_SWAP and move.src_rank == my_rank:
-                target_slot = move.src_slot  # arriving: move.evicted_expert
+                arriving, target_slot = move.evicted_expert, move.src_slot
             else:
                 continue
-            staging.install(layer, entry, bank, layout, projection, target_slot)
+            staged = staging.slot(layer, entry, generation)
+            native = PROJECTION_TO_NATIVE[projection]
+            slot_size = layout.slot_size(native, target_slot)
+            if staged is not None and staged.get("weight") is not None and                     staged["weight"].numel() != slot_size:
+                logger.error(  # bring-up forensics (bug K)
+                    "[mp-eplb] install mismatch: layer=%d proj=%s kind=%s arriving=%d "
+                    "slot=%d slot_size=%d staged=%d gen=%s entry=%d",
+                    layer, projection, move.kind, arriving, target_slot, slot_size,
+                    staged["weight"].numel(), generation, entry,
+                )
+            staging.install(layer, entry, bank, layout, projection, target_slot, generation)
 
     def on_step_end(self) -> None:
         """Feed per-layer logical row counters, then advance the slow ring.

@@ -41,6 +41,18 @@ import torch
 from vllm.logger import logger
 
 
+def scatter_local_to_global(global_window: torch.Tensor, local_window: torch.Tensor, start: int) -> None:
+    """Copy one rank's local expert columns into its slice of the global layout.
+
+    ``global_window`` ``[steps, layers, total_experts]``; ``local_window``
+    ``[steps, layers, local_experts]`` lands at ``[..., start:start+local]``.
+    All other columns stay zero so the following EP all_reduce sums every
+    rank's contribution without positional aliasing.
+    """
+    width = local_window.shape[-1]
+    global_window[..., start : start + width].copy_(local_window)
+
+
 class _AsyncFlushWorker:
     """Daemon thread that owns the controller and a dedicated NPU stream.
 
@@ -63,6 +75,8 @@ class _AsyncFlushWorker:
         self.ep_rank = ep_rank
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._stop = threading.Event()
+        self._consistency = None
+        self._dist = None
         # Double-buffer handshake: the producer may only reuse a window once
         # the worker's D2H has finished (flag set after the private-stream
         # synchronize below).
@@ -83,9 +97,29 @@ class _AsyncFlushWorker:
     def window_free(self, buffer_id: int) -> bool:
         return self._window_free.get(buffer_id, True)
 
+    def enable_global_window_consistency(self, group) -> None:
+        """All_reduce ring windows across the EP group at each boundary.
+
+        Real migration requires every rank to plan from the SAME global load
+        view (bring-up round 3: rank-local windows produced divergent plans ->
+        unmatched P2P -> HCCL wedged the device). Each local window is
+        scattered into its rank slice of a global-layout buffer, summed across
+        ranks on the private stream, then fed whole — deterministic planners
+        then emit identical moves on every rank, so sender/receiver ops pair.
+        """
+        import torch.distributed as dist
+
+        total_n = self.runtime.controller.num_experts
+        local_n = total_n // self.ep_size
+        self._consistency = dict(
+            group=group, local_n=local_n, start=self.ep_rank * local_n, total_n=total_n
+        )
+        self._dist = dist
+
     def _loop(self) -> None:
         stream = None
         pinned = None
+        global_window = None
         total_n = self.runtime.controller.num_experts
         local_n = total_n // self.ep_size
         start = self.ep_rank * local_n
@@ -108,6 +142,31 @@ class _AsyncFlushWorker:
                 # block — this only orders the private stream).
                 if event is not None:
                     stream.wait_event(event)
+                consistency = getattr(self, "_consistency", None)
+                if kind == "window" and consistency is not None:
+                    if global_window is None:
+                        global_window = torch.zeros(
+                            payload.shape[0], payload.shape[1], consistency["total_n"],
+                            dtype=payload.dtype, device=payload.device,
+                        )
+                    with torch.npu.stream(stream):
+                        global_window.zero_()
+                        scatter_local_to_global(
+                            global_window, payload, consistency["start"]
+                        )
+                        self._dist.all_reduce(global_window, group=consistency["group"])
+                        if pinned is None or pinned.shape != global_window.shape:
+                            pinned = torch.empty(
+                                global_window.shape, dtype=global_window.dtype,
+                                device="cpu", pin_memory=True,
+                            )
+                        pinned.copy_(global_window, non_blocking=True)
+                    stream.synchronize()
+                    # Rows are already in global layout: feed directly.
+                    for step_rows in pinned.tolist():
+                        self.runtime.feed_global_window(step_rows)
+                    self._window_free[buffer_id] = True
+                    continue
                 with torch.npu.stream(stream):
                     if pinned is None or pinned.shape != payload.shape:
                         pinned = torch.empty(
@@ -308,14 +367,50 @@ def _patch_load_accounting(weights, counter_view=None) -> None:
     weights.apply = counted_apply
 
 
+def _per_layer_quant_types(model_path: str, num_experts: int, num_layers: int):
+    """Per-layer per-projection type tables from experts.json.
+
+    The mixed-precision sets differ on EVERY layer of the hot checkpoint
+    (43 distinct (w13, w2) sets — bring-up bug F-2, 11-25), so byte geometry
+    must be derived per layer. Returns ``{layer: {"w13": {...}, "w2": {...}}}``.
+    """
+    default = {
+        layer: {
+            "w13": {e: "vq2" for e in range(num_experts)},
+            "w2": {e: "vq2" for e in range(num_experts)},
+        }
+        for layer in range(num_layers)
+    }
+    path = os.path.join(model_path, "experts.json")
+    if not os.path.exists(path):
+        logger.warning("[mp-eplb] experts.json not found at %s; assuming all vq2", path)
+        return default
+    with open(path) as f:
+        data = json.load(f)
+    layers = data.get("layers") or {}
+    for layer_id, layer in layers.items():
+        try:
+            table = default[int(layer_id)]
+        except (KeyError, ValueError):
+            continue
+        for e in layer.get("w13_mxfp4") or []:
+            table["w13"][int(e)] = "mxfp4"
+        for e in layer.get("w2_mxfp4") or []:
+            table["w2"][int(e)] = "mxfp4"
+    return default
+
+
 def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int, str]]:
     """Build controller-level quant types from the checkpoint's experts.json.
 
     The controller keeps one global expert->type map (no per-layer dimension);
     layer 0's layout is used as the representative. plan_only planning cost
-    estimates are insensitive to this choice. BankSlotTable assumes an expert
-    occupies the same qtype slot in both projections, so w2 mirrors w13 (real
-    mixed weights break that assumption; plan_only never migrates).
+    estimates are insensitive to this choice. w13/w2 type sets are read
+    independently (bring-up bug F, 11-25: the noperm-hot checkpoint has 4
+    w13-mxfp4 but 61 w2-mxfp4 experts — mirroring w13 into w2 corrupted the
+    down-projection byte geometry of 57 experts and the install copy_ died
+    with aclnnInplaceCopy 107001). The slot POOL type (move.quant_type,
+    BankSlotTable) still follows w13; only byte geometry is per-projection.
     """
     quant = {"w13": {e: "vq2" for e in range(num_experts)},
              "w2": {e: "vq2" for e in range(num_experts)}}
@@ -329,7 +424,8 @@ def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int
     layer0 = layers.get("0") or next(iter(layers.values()), {})
     for e in layer0.get("w13_mxfp4") or []:
         quant["w13"][int(e)] = "mxfp4"
-    quant["w2"] = dict(quant["w13"])
+    for e in layer0.get("w2_mxfp4") or []:
+        quant["w2"][int(e)] = "mxfp4"
     return quant
 
 
@@ -392,6 +488,7 @@ def create_mp_eplb_driver(model_runner):
 
     layers = {}
     local_to_global: dict[int, list[int]] = {}  # bank slot order -> global id
+    module_quant_types: dict[int, dict | None] = {}
     ep_size = ep_rank = None
     for name, module in model_runner.model.named_modules():
         weights = getattr(module, "vq2a8_weights", None)
@@ -409,6 +506,9 @@ def create_mp_eplb_driver(model_runner):
         local_to_global[layer_idx] = sorted(
             getattr(module, "vq2a8_local_global_expert_ids", [])
         )
+        # Ground-truth per-layer type table from the loaded inventory (the
+        # packed bank is built from it); experts.json is only a fallback.
+        module_quant_types[layer_idx] = getattr(module, "vq2a8_quant_types", None)
         if ep_size is None:
             ep_size = getattr(module, "vq2a8_ep_size", 1)
             ep_rank = getattr(module, "vq2a8_ep_rank", 0)
@@ -470,30 +570,86 @@ def create_mp_eplb_driver(model_runner):
         from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout
 
         layouts = {}
-        w13_types = quant_types["w13"]
+        per_layer = _per_layer_quant_types(model_cfg.model, local_n * ep_size, len(layers))
+        for layer_idx, table in module_quant_types.items():
+            if table and all(proj in table for proj in ("w13", "w2")):
+                per_layer[layer_idx] = table
         for layer_idx, weights in layers.items():
             global_ids = local_to_global[layer_idx]
+            types_l = per_layer[layer_idx]
             layouts[layer_idx] = FullFFNBankLayout(
                 weights.specs,
                 weights.full_ffn_bank["expert_ids"],
-                lambda local, _ids=global_ids, _types=w13_types: _types[_ids[local]],
+                lambda local, projection, _ids=global_ids, _t=types_l: _t[projection][_ids[local]],
+                global_ids=global_ids,
             )
+
+        def byte_compatible(layer: int, move) -> bool:
+            """Deterministic on EVERY rank (bring-up bug H, 11-25): verdicts
+            derived only from the global per-layer type table and the linear
+            baseline arithmetic (slot i on rank r packs expert r*L+i), never
+            from this rank's own layout — a rank-local judgement could
+            disagree across ranks, skip one side of a P2P pair and wedge the
+            peer's wait(). An endpoint is installable iff the arriving
+            expert's per-projection byte size equals the slot's packed
+            baseline size on that layer."""
+            table_l = per_layer[layer]
+            local_n_l = local_n
+
+            def endpoint_ok(arriving, rank, slot) -> bool:
+                if arriving is None:
+                    return True
+                baseline_global = rank * local_n_l + slot
+                for projection in ("w13", "w2"):
+                    native = {"w13": "gate", "w2": "down"}[projection]
+                    slot_type = table_l[projection].get(baseline_global, "vq2")
+                    arriving_type = table_l[projection].get(arriving, "vq2")
+                    if slot_type != arriving_type:
+                        return False
+                return True
+
+            return endpoint_ok(move.expert_id, move.dst_rank, move.dst_slot) and endpoint_ok(
+                move.evicted_expert, move.src_rank, move.src_slot
+            )
+
+        runtime.controller.executor.compat_checker = byte_compatible
         from vllm.distributed import get_ep_group
 
         # dist.P2POp needs the underlying torch ProcessGroup; get_ep_group()
         # returns vllm's GroupCoordinator wrapper (bring-up bug A, 11-24).
+        ep_group = get_ep_group().device_group
         runtime.enable_real_migration(
-            get_ep_group().device_group,
+            ep_group,
             lambda layer: layers[layer].full_ffn_bank,
             lambda layer: layouts[layer],
+            type_getter=lambda layer, gid, proj, fallback:
+                per_layer[layer][proj].get(gid, fallback),
         )
+        # Plan consistency: all_reduce ring windows so every rank plans from
+        # the same global load view (bring-up round 3 blocker, 11-24) —
+        # wired onto the driver's worker after construction below.
+        # P2 index sync mode: bring-up (UNSAFE) defaults to keeping the device
+        # index tensors at the linear baseline — a partial post-swap rewrite
+        # leaves -1/cleared slots that destabilize the identity-route path
+        # before #5 lands. MP_EPLB_P2_SYNC=1 forces the guarded rewrite.
+        p2_sync = os.environ.get("MP_EPLB_P2_SYNC", "0").strip().lower() in ("1", "true", "yes")
+        if not p2_sync:
+            runtime.controller.executor.device_index_writer = None
+            logger.warning(
+                "[mp-eplb] P2 index sync DISABLED (bring-up): device indexes stay at "
+                "the linear baseline while bytes move; set MP_EPLB_P2_SYNC=1 to enable "
+                "the guarded post-migration rewrite."
+            )
     logger.warning(
         "[mp-eplb] driver created (async): mode=%s plan_only=%s flush=%s layers=%d experts=%d "
         "ep=%d/%d heat_window=%d steps",
         options.mode, plan_only, flush_mode, len(layers), local_n * ep_size, ep_rank, ep_size,
         runtime.controller._heat_steps(),
     )
-    return MpEplbDriver(
+    driver = MpEplbDriver(
         runtime, ep_size, ep_rank,
         flush_mode=flush_mode, counters=counters, window_pair=window_pair,
     )
+    if not plan_only:
+        driver._worker.enable_global_window_consistency(ep_group)
+    return driver

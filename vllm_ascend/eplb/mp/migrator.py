@@ -108,6 +108,7 @@ class MigrationExecutor:
         device_index_writer=None,  # callable(rank, qtype) -> device tensors; optional
         rank: int | None = None,  # this worker's EP rank; None = global/test view
         install_hook=None,  # callable(layer, install_plan); P1 bytes -> bank slots
+        compat_checker=None,  # callable(layer, move) -> bool; byte geometry gate
     ):
         self.placement = placement
         self.split_tables = split_tables or {}
@@ -115,12 +116,13 @@ class MigrationExecutor:
         self.device_index_writer = device_index_writer
         self.rank = rank
         self.install_hook = install_hook
+        self.compat_checker = compat_checker
         self.state = MoveStage.WAITING
         self._pending: list[ExpertMove] = []
         self._handle = None
         self._staging_used = 0
-        # (move, projection, entry) — consumed at commit by the install hook
-        # to copy staged bundles into their target bank slots.
+        # (move, projection, entry) — pinned to a staging pool generation at
+        # commit and consumed by the install hook on the decode stream.
         self._install_plan: list[tuple[ExpertMove, str, int]] = []
         # Device-side commits deferred to the decode stream (see commit_layer):
         # produced by the background thread, drained by the driver's flush().
@@ -144,6 +146,12 @@ class MigrationExecutor:
         for move in ordered:
             if move.kind == MOVE_EVICT:
                 self._pending.append(move)  # local table change only, no transfer
+                continue
+            if self.compat_checker is not None and not self.compat_checker(layer, move):
+                logger.warning(
+                    "[mp-eplb] skipping byte-incompatible %s move for expert %d on layer %d "
+                    "(per-layer packed types differ)", move.kind, move.expert_id, layer,
+                )
                 continue
             entries = self._allocate_staging(move, staging_capacity)
             if entries is None:
@@ -192,7 +200,10 @@ class MigrationExecutor:
                 quant_type=move.quant_type, projection=projection, field=field_name,
                 staging_index=staging_index,
             ))
-        if am_dst and move.kind == MOVE_FILL:
+        if am_dst:
+            # expert_id lands in dst_slot for BOTH fill and swap (bring-up
+            # bug D, 11-25: the swap dst never issued this recv, so its
+            # staging pool stayed unbound and the deferred install crashed).
             ops.append(P2POp(
                 kind="recv", peer_rank=move.src_rank, expert_id=move.expert_id,
                 quant_type=move.quant_type, projection=projection, field=field_name,
@@ -260,9 +271,12 @@ class MigrationExecutor:
                 result.applied.append(move)
             except ValueError:
                 result.skipped.append(move)  # rollback: P1 left untouched
+        generation = getattr(self.comm, "last_generation", None)
         with self._device_lock:
             if self._install_plan:
-                self._pending_installs.append((layer, self._install_plan))
+                self._pending_installs.append(
+                    (layer, [(m, p, e, generation) for (m, p, e) in self._install_plan])
+                )
             if self._index_syncs:
                 self._pending_index_syncs.update(self._index_syncs)
         self._pending = []

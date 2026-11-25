@@ -32,6 +32,13 @@ class BankSlotTable:
     ep_rank: int
     capacity: dict[str, int]
     slots: dict[tuple[str, str], list[int]]
+    # Per-projection expert types (bring-up bug G, 11-25): real mixed
+    # checkpoints assign w13/w2 types independently, so an expert may live in
+    # (w13, vq2) and (w2, mxfp4) at the SAME bank slot index.
+    type_of: dict[str, dict[int, str]]
+    # Fixed per-slot (w13, w2) byte-type pair from the packed baseline;
+    # spare tail slots are typed symmetrically by their spare pool.
+    slot_types: list[tuple[str, str]]
 
     @classmethod
     def create(
@@ -45,23 +52,46 @@ class BankSlotTable:
     ) -> "BankSlotTable":
         """Build the linear baseline with spare tail slots (doc 2.5-D).
 
-        ``quant_types[kind][expert]`` follows ``VQ2A8LayerSpec.quant_types``;
-        ``spare_slots[qtype]`` is the per-rank replica budget for that type.
+        ``quant_types[kind][expert]`` follows ``VQ2A8LayerSpec.quant_types``
+        and may differ per projection; ``spare_slots[qtype]`` is the per-rank
+        replica budget for that type.
         """
         slots: dict[tuple[str, str], list[int]] = {}
         capacity: dict[str, int] = {}
+        # Bank-aligned layout (bug G): the packed bank uses ONE slot index per
+        # expert for BOTH projections, sized by that expert's per-projection
+        # types. Type-partitioned active lists would misalign asymmetric
+        # experts' w13/w2 indices, so every table spans the full bank length
+        # and each expert is placed at its bank index in its own-type tables.
+        order = sorted(local_experts)
+        total = len(order) + sum(spare_slots.values())
         for kind in ("w13", "w2"):
             for qtype in QUANT_TYPES:
-                active = [e for e in sorted(local_experts) if quant_types[kind][e] == qtype]
-                spare = spare_slots.get(qtype, 0)
-                slots[(kind, qtype)] = active + [EMPTY_SLOT] * spare
-                capacity[qtype] = max(capacity.get(qtype, 0), len(active) + spare)
+                slots[(kind, qtype)] = [EMPTY_SLOT] * total
+                capacity[qtype] = max(
+                    capacity.get(qtype, 0),
+                    sum(1 for e in order if quant_types[kind][e] == qtype)
+                    + spare_slots.get(qtype, 0),
+                )
+        slot_types: list[tuple[str, str]] = []
+        for expert in order:
+            slot_types.append((quant_types["w13"][expert], quant_types["w2"][expert]))
+        spare_index = len(order)
+        for qtype in QUANT_TYPES:
+            for _ in range(spare_slots.get(qtype, 0)):
+                slot_types.append((qtype, qtype))
+                spare_index += 1
+        for index, expert in enumerate(order):
+            slots[("w13", quant_types["w13"][expert])][index] = expert
+            slots[("w2", quant_types["w2"][expert])][index] = expert
         return cls(
             num_experts=num_experts,
             ep_size=ep_size,
             ep_rank=ep_rank,
             capacity=capacity,
             slots=slots,
+            type_of=quant_types,
+            slot_types=slot_types,
         )
 
     # -- queries -----------------------------------------------------------
@@ -81,8 +111,20 @@ class BankSlotTable:
         found = self.slot_of(expert)
         return found[0] if found else None
 
+    def vacant(self, slot: int) -> bool:
+        """A bank slot is free iff BOTH projections' tables are empty there."""
+        return all(
+            self.slots[(proj, qtype)][slot] == EMPTY_SLOT
+            for proj in ("w13", "w2") for qtype in QUANT_TYPES
+        )
+
     def free_slots(self, qtype: str, proj: str = "w13") -> list[int]:
-        return [i for i, e in enumerate(self.slots[(proj, qtype)]) if e == EMPTY_SLOT]
+        """Vacant slots whose packed byte pair is symmetric ``(qtype, qtype)``,
+        i.e. usable by a same-type replica without repacking."""
+        return [
+            i for i in range(len(self.slot_types))
+            if self.vacant(i) and self.slot_types[i] == (qtype, qtype)
+        ]
 
     def bytes_used(self, nbytes_of) -> int:
         """Sum bundle bytes of active slots (staging added by the caller)."""
@@ -99,32 +141,62 @@ class BankSlotTable:
 
     # -- mutations (value-only, shape-preserving; P2 commit side) ----------
 
+    def _w2_home(self, expert: int, slot: int) -> tuple[str, list[int]]:
+        """Locate ``expert``'s w2 table entry (own type, same slot index).
+
+        The packed bank uses ONE slot index per expert for both projections,
+        but the expert's w2 pool is its own w2 type's table (asymmetric
+        mixed-precision checkpoints, bug G)."""
+        found = self.slot_of(expert, "w2")
+        if found is None:
+            raise ValueError(f"expert {expert} absent from w2 tables.")
+        q2, slot2 = found
+        if slot2 != slot:
+            raise ValueError(
+                f"w2 slot {slot2} of expert {expert} disagrees with bank slot {slot}."
+            )
+        return q2, self.slots[("w2", q2)]
+
     def swap(self, qtype: str, slot: int, incoming_expert: int) -> int:
         """Replace the expert at ``slot`` with ``incoming_expert`` (both
-        projections); returns the expert that was swapped out."""
+        projections, per-projection typing); returns the swapped-out expert.
+
+        Byte compatibility: the packed slot's w2 region is sized by the
+        OUTGOING expert's w2 type, so the incoming expert must share it —
+        mismatched pairs raise and the migrator records the move as skipped."""
         old = self.slots[("w13", qtype)][slot]
         if old == EMPTY_SLOT:
             raise ValueError(f"swap needs an active slot, slot {slot} is empty.")
-        for proj in ("w13", "w2"):
-            table = self.slots[(proj, qtype)]
-            if table[slot] != old:
-                raise ValueError(f"{proj}/{qtype} slot {slot} disagrees with w13.")
-            table[slot] = incoming_expert
+        q2_old, w2_table = self._w2_home(old, slot)
+        if self.type_of["w2"].get(incoming_expert) not in (None, q2_old):
+            raise ValueError(
+                f"swap byte-incompatible: w2 type of {incoming_expert} "
+                f"({self.type_of['w2'][incoming_expert]}) != slot's ({q2_old})."
+            )
+        self.slots[("w13", qtype)][slot] = incoming_expert
+        w2_table[slot] = incoming_expert
         return old
 
     def fill(self, qtype: str, slot: int, expert: int) -> None:
-        for proj in ("w13", "w2"):
-            table = self.slots[(proj, qtype)]
-            if table[slot] != EMPTY_SLOT:
-                raise ValueError(f"fill into occupied slot {slot} of {proj}/{qtype}.")
-            table[slot] = expert
+        pair = (self.type_of["w13"].get(expert, qtype), self.type_of["w2"].get(expert, qtype))
+        if pair != self.slot_types[slot]:
+            # The packed slot's byte regions are sized by its baseline type
+            # pair; only experts sharing the pair can land without repacking.
+            raise ValueError(
+                f"fill byte-incompatible: expert {expert} types {pair} != "
+                f"slot {slot} packed {self.slot_types[slot]}."
+            )
+        if not self.vacant(slot):
+            raise ValueError(f"fill into occupied slot {slot}.")
+        slots_w13 = self.slots[("w13", pair[0])]
+        slots_w2 = self.slots[("w2", pair[1])]
+        slots_w13[slot] = expert
+        slots_w2[slot] = expert
 
     def evict(self, qtype: str, slot: int, expert: int) -> None:
-        for proj in ("w13", "w2"):
-            table = self.slots[(proj, qtype)]
-            if table[slot] != expert:
-                raise ValueError(f"evict mismatch at {proj}/{qtype} slot {slot}.")
-            table[slot] = EMPTY_SLOT
+        self.slots[("w13", qtype)][slot] = EMPTY_SLOT
+        _q2, w2_table = self._w2_home(expert, slot)
+        w2_table[slot] = EMPTY_SLOT
 
     # -- device index materialization --------------------------------------
 
