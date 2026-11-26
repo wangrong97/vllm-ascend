@@ -95,6 +95,97 @@
 
 实现文档 §8 借鉴清单的"长期项"即指此:MRV2 dispatch 输出计数这条路打通后(依赖实现文档 §11 #7),`counted_apply` 可整体换成此 op——热路径记账从每层 3-4 个小核降到每层 1 个核。
 
+### 3.2 `AscendEplbState` 各函数作用与调用链(条目 3 展开)
+
+`vllm_ascend/distributed/eplb/eplb_state.py:148`(605 行):基线 EPLB 的**每 worker 单例状态机**,继承上游 `EplbState`,在其上加"自定义负载统计 + 异步重排"两层。
+
+**① 生命周期**
+
+| 函数 | 作用 |
+| --- | --- |
+| `__init__`(:154) | 采样标志(`_is_load_sampling_step`/`_should_collect_local_load`)、异步停止事件、HIXL 会话槽 |
+| `add_model`(:179) | EP 组上下文里建上游布局;policy 提供时序统计时 `_initialize_load_stats_state` |
+| `from_mapping`(:574) | 从已知 physical_to_logical 重建(elastic EP/换映射);尾部 `refresh_model_routing_tables` |
+| `start_async_loop`(:236) | 启动上游 async worker;存在 HIXL(跨机分层)通信器时建 `_HixlSession` 并校验 |
+| `close`(:203) | suspended → `drain_async` 确认残余 → join worker → 关 HIXL;失败存 `_close_error` |
+| `raise_if_close_failed`(:225) | 各入口先调:close 曾失败则立即抛(不静默带病运行) |
+
+**② 逐拍(每 decode step)**
+
+| 函数 | 作用 |
+| --- | --- |
+| `step`(:340) | 读 controller 预置采样标志(剔除 dummy/profile 步),写环形 `_local_load_collection_mask[i]` 与 `_physical_load_sample_slots[i]`(本步计数落在设备窗哪个槽);环满推进 start_index;`super().step()` 走上游窗口指针 |
+| `_discard_samples_from_old_mapping`(:298) | 上次重排后映射已换 → 作废窗口全部旧样本(旧放置负载对新规划无意义),游标归零 |
+| `_ordered_load_step_indices`(:313) | 环形窗口按时间序展开 |
+
+前置配合(controller 侧):`prepare_forward` 每步 `should_record_tensor.fill_(采样?)` —— §3.1 的设备开关,决定本步图回放记不记。
+
+**③ 聚合(rearrange 时,主线程)**
+
+| 函数 | 作用 |
+| --- | --- |
+| `collect_global_load_stats`(:374) | **核心聚合**:①cpu_group all_reduce 采样 mask → 取任一 rank 采过的步;②按 slot 从设备环窗 `index_select` 样本;③`policy.prepare_local_load_stats`(时序变换);④`_map_physical_stats_to_logical` 物理→逻辑;⑤device_group all_reduce 得全局统计 |
+| `_map_physical_stats_to_logical`(:318) | 按当前映射把每物理槽统计 `scatter_add_` 到逻辑专家维——**多副本统计合并**发生处 |
+| `publish_async_load_stats`(:423) | 结果挂 `model_state._policy_load_stats` + 组装 `EplbStats`,标记 `rebalanced=True`,**`rearrange_event.record()` 唤醒异步 worker** |
+| `_has_global_fresh_recorded_load`(:444) | 廉价闸门:EP 各 rank"有新负载"标志 all_reduce——空闲期跳过整轮重排 |
+| `get_rank_node_ids`(:274) | 节点发现(`in_the_same_node_as`),缓存供 EplbStats 的 num_nodes |
+
+**④ rearrange 入口与异步握手**
+
+| 函数 | 作用 |
+| --- | --- |
+| `rearrange`(:470) | 重排总入口(上游按 step_interval 调):suspended/闸门不过→None;异步+自定义→collect+publish;同步→`super().rearrange`(阻塞规划+通信)+刷新路由表;清 `_has_fresh_recorded_load` |
+| `wait_for_rearrangement`(:195) | **worker 侧**:轮询 `rearrange_event._recorded`(可响应 stop)再在 worker 自己的 stream 上 wait |
+| `_all_ranks_result_ready`(:534) | 前台每步探询:本层迁移结果是否全 EP rank 齐;顺带统计迁移耗时步数 |
+| `_poll_pipelined_readiness`(:549) | **流水化就绪探测**:上一轮的 async all_reduce(work 句柄缓存)这一轮才 wait——集合等待藏进一个迭代周期,前台近零阻塞;累计 `foreground_wait_ms` |
+| `drain_async`(:506) | 收尾确认:等残余 ready-work;循环消费 `pending_result` 至 `rebalanced=False`,每个结果记 `consumed_event`(worker 据此推进下一层) |
+
+**⑤ 层级辅助(AscendEplbLayerState + 模块函数)**
+
+| 函数 | 作用 |
+| --- | --- |
+| `from_upstream`(:64) | 上游层状态适配成 Ascend 层状态 |
+| `_set_local_expert_range`(:75) | 按本 rank 专家区间切 `expert_load_view`(§3.1 记账 op 的写入视图) |
+| `set_layer_state`(:83) | 映射变更后重设区间+视图 |
+| `refresh_expert_replica_routing_table`(:99) | 按当前映射+副本数重建 rank 感知副本轮转表(§3.1 姊妹算子的输入) |
+| `refresh_model_routing_tables`(:122) | 对全部层批量刷新上表(每次重排后) |
+
+**调用链**:
+
+```
+【每步稳态】(v1)
+model_runner execute_model ── step_eplb_after ──▶ controller/state
+  ├─ (forward 前) prepare_forward → should_record_tensor.fill_(采样?)
+  ├─ forward: MRV2 算子 → _record_v2_eplb_load → 记账 op 累加 expert_load_view
+  └─ state.step(): 旧样本作废检查 → 环形 mask/slot 推进 → super().step()
+
+【rearrange 周期】(每 step_interval 步)
+上游周期逻辑 ──▶ AscendEplbState.rearrange()
+  ├─ _has_global_fresh_recorded_load()? ──否──▶ return(空闲跳过)
+  ├─ [异步路径] collect_global_load_stats()
+  │     mask all_reduce(cpu) → 窗口 index_select → policy 时序变换
+  │     → 物理→逻辑 scatter_add → 统计 all_reduce(device)
+  │   → publish_async_load_stats() → rearrange_event.record()
+  └─ [异步 worker 线程](上游 async_worker.py)
+      wait_for_rearrangement → 读 EplbStats → policy.apply → 新映射
+      → 逐层迁移(communicator/EplbUpdator P2P):
+          每层 pending_result → _all_ranks_result_ready()(前台流水化探询)
+          → 前台消费 → consumed_event.record() → worker 下一层 → 末层 rebalanced=False
+  (同步路径: super().rearrange 阻塞做完 + refresh_model_routing_tables)
+
+【关闭】close(): drain_async() → stop → join worker → 关 HIXL
+```
+
+**与 mp-eplb 的映射**(读码对照):
+
+| AscendEplbState 侧 | mp-eplb 对应物 |
+| --- | --- |
+| `step()` 环形 mask/slot | ring 窗口写 + 边界提交 |
+| `collect_global_load_stats` 双 all_reduce | 全局窗口散射+all_reduce(链④) |
+| `rearrange_event` + async worker | 后台线程 + 窗口提交 |
+| `pending_result`/`consumed_event` 逐层握手 | 延迟设备提交 + decode 流逐层 drain(链⑥) |
+| `refresh_expert_replica_routing_table` | log2phy 重建(`_rebuild_routing_remap`) |
+
 ## 4. 建议路线与语义锚点
 
 - **理解混精改造**(为什么有 mp 包):A-1 → A-5 → A-6(驱动 → 状态机 → 执行器),对照实现文档 §5 六条链;细节按需下钻 A-7/A-8。
