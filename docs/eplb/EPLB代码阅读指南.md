@@ -55,6 +55,46 @@
 | 5 | 上游骨架 `site-packages/vllm/distributed/eplb/` | `async_worker.py`(守护线程+独立流+事件)、`eplb_state.py`(rearrange 语义)、`eplb_communicator.py`(pinned 通信)、`rebalance_execute.py` —— mp-eplb v4 异步 driver 的原型(实现文档 §9.5"上游正确姿势") |
 | 6 | `site-packages/vllm/v1/worker/gpu/eplb_utils.py:21` `step_eplb_after` | v1 每步装饰器(model_runner import 的即此) |
 
+### 3.1 记账算子 `ascend_eplb_record_expert_tokens` 详解(条目 1 展开)
+
+**是什么**:`vllm_ascend/ops/fused_moe/eplb.py:108` 注册的 torch custom op(`direct_register_custom_op`,声明 `mutates_args=["expert_load_view"]` 即原地写)。NPU 实现走 Triton-NPU 内核(`vllm_ascend/ops/triton/eplb.py:86` `record_expert_tokens_triton` → `_record_expert_tokens_kernel`),CPU 走同文件 python 回退。调用点 `routed_experts.py:343`——`quant_method.apply` 返回的 `result.expert_tokens`(**MRV2 MoE 算子顺手输出的每本地专家 token 数**)直接喂入,计算路径零包装。
+
+**语义:一个核内做完"差分 + 门控 + 累加"**:
+
+```
+输入:
+  expert_tokens      [本地专家数]       ← 算子直出的计数
+  expert_load_view   [物理专家数] 视图   ← 常驻设备负载窗口的本次切片
+  record_enabled     () bool 设备张量    ← 采样开关(设备值!)
+  group_list_type    0=前缀和 / 1=直读计数
+  local_expert_start 本 rank 在物理专家空间的偏移
+
+内核(triton/eplb.py:39, 单 block):
+  if record_enabled != 0:                          ← 设备侧自选通
+      counts = type==1 ? 直读 : current-previous   ← 前缀和差分
+      expert_load[start+i] += counts[i]            ← 原地累加进窗口
+```
+
+对照 mp-eplb `counted_apply` 的 python 三步(`.to().clamp_min(0)` → 差分 `cat` → `add_`×mask):此处融合为**一个核**。
+
+**为什么必须是 custom op(三个设计理由)**:
+
+1. **图捕获**:`mutates_args` 声明副作用后,图捕获/fake 模式正确处理(带 `_record_expert_tokens_fake` 桩)——算子可捕获进 decode 图,回放地址恒定;
+2. **设备值选通**:`record_enabled` 是**设备张量**,每步由 controller `fill_` 翻值——被捕获的同一核回放时按当前值决定记不记,**换采样相位不用重捕图**(`prepare_forward` 里 `should_record_tensor.fill_(...)` 的落点);
+3. **全程在 device**:差分/门控/累加单核完成,无主机往返。
+
+**姊妹算子** `ascend_eplb_map_to_physical`(`eplb.py:96` 注册)= log2phy 的**增强版**:`build_expert_replica_routing_table` 构造 rank 感知副本轮转表(`(row + ep_rank + logical_id) % replica_count` 选副本),同一逻辑专家的多副本按 rank/行轮转分流,gather 也是一个 Triton 核——基线"冗余副本负载分摊"的路由侧机制。
+
+**与 mp-eplb 的对照**:
+
+| | 基线此 op | mp-eplb counted_apply |
+| --- | --- | --- |
+| 计数来源 | MRV2 算子直出 `expert_tokens` | 包装 apply 读 `group_list` 差分 |
+| 实现 | 单个融合 Triton 核 + custom op 注册 | python torch 算子(每层每步 3-4 个小核) |
+| 选通 | 设备张量,图内自选通 | 无选通(每步都记,EWMA 平滑 dummy) |
+
+实现文档 §8 借鉴清单的"长期项"即指此:MRV2 dispatch 输出计数这条路打通后(依赖实现文档 §11 #7),`counted_apply` 可整体换成此 op——热路径记账从每层 3-4 个小核降到每层 1 个核。
+
 ## 4. 建议路线与语义锚点
 
 - **理解混精改造**(为什么有 mp 包):A-1 → A-5 → A-6(驱动 → 状态机 → 执行器),对照实现文档 §5 六条链;细节按需下钻 A-7/A-8。
