@@ -1,8 +1,8 @@
 # 混精 EPLB(VQ2A8 × 冗余专家 × token 分流)实现说明:修改逻辑、调用链与开关
 
 > 对应设计文档:`/mnt/share/w00608002/work/eplb/EPLB混精结合_规划与权重搬运算法设计.md`
-> 代码基线:分支 `eplb_export_mix_precision_v0.30.0_1119`(HEAD `6a6bba0e3`,2026-11-19;另有 2 处未提交的 E8M0/U8 加载别名,见 §2.4)
-> 实现包:`vllm_ascend/eplb/mp/`(9 文件);运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`;测试:`tests/eplb_mp/`(47 用例)
+> 代码基线:分支 `eplb_export_mix_precision_v0.30.0_1119`(bring-up 后 HEAD,2026-11-26;流程现状见 §5/§7,修复台账见 §12)
+> 实现包:`vllm_ascend/eplb/mp/`(9 文件);运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`;测试:`tests/eplb_mp/`(74 用例)
 > 本文回答三个问题:**改了什么、怎么被调用、开关如何让修改生效/失效**。
 > 性能验证结论(2026-11-18~19 四轮采集)见 §9;产物在 `output/eplb-perf-1118-1500/`。
 
@@ -111,11 +111,12 @@ NPUModelRunner.load_model() 末尾                       # worker/v2/model_runne
        ├─ 非 (enabled and dynamic) → return None        # off/static 两类都不建 driver
        ├─ 遍历 model.named_modules() 找 vq2a8_weights → layers{layer_idx: weights}
        │   (ep_size/ep_rank 取自模块属性 vq2a8_ep_size / vq2a8_ep_rank)
-       ├─ 每层 _patch_load_accounting(weights)          # ★ 记账注入(链②)
+       ├─ ring: 共享计数器+双窗口 → 每层 _patch_load_accounting(weights, 行视图)  # ★链②
        ├─ MPRuntime(options, layers, ep_size, ep_rank,
-       │            quant_types, comm=None, plan_only=True)
+       │            quant_types, comm=None, plan_only=_resolve_plan_only())
        │   └─ controller.bind_geometry(hidden, moe_intermediate)   # 字节核算
-       └─ return MpEplbDriver(runtime, ep_size, ep_rank)
+       └─ 真实迁移: 位图 ground truth/compat 门/HCCL backend/log2phy 挂载(链①)
+          → return MpEplbDriver(runtime, ep_size, ep_rank, flush_mode, counters, window_pair)
 ```
 
 要点:开关只解析一次(driver 创建时);运行期所有分支只判断 `options.*` / `plan_only`。**static 模式当前生产路径不驱动**(`create_mp_eplb_driver` 对非 dynamic 一律返回 None;`run_static_once()` 仅测试/手工调用)。
@@ -148,99 +149,112 @@ NPUModelRunner.execute_model() 返回前                   # model_runner.py:848
 
 ## 5. 生效路径详解(六条链)
 
-### 5.1 链①:driver 创建与记账注入(加载期,一次)
+> 当前实现形态:ring 计数窗口(默认)+ 真实搬运执行链(§12 台账收敛后)。`MP_EPLB_FLUSH=per_step` 可回退 v4 逐步形态。
+
+### 5.1 链①:driver 创建(加载期,一次)
 
 ```
 create_mp_eplb_driver(model_runner)                     # eplb_mp_driver.py
+  ├─ 开关解析: MP_EPLB_MODE/OPTIONS_JSON → options
+  │            MP_EPLB_PLAN_ONLY(默认1) → 0 且无 MP_EPLB_MIGRATE_UNSAFE=1 → 启动即拒绝
+  │            MP_EPLB_FLUSH = ring(默认)|per_step;  MP_EPLB_P2_SYNC(默认0)
   ├─ layers = {layer_idx: weights}                      # named_modules 找 vq2a8_weights
-  ├─ ★ for weights: _patch_load_accounting(weights)
-  │     weights.moe_load = torch.zeros(num_experts, int64, device)
-  │     counted_apply = 原 apply 之后追加:
-  │        counts = group_list.to(int64).clamp_min(0); type==0 时差分
-  │        weights.moe_load[:n].add_(counts)
-  │     # 计数是前向路径上的普通 torch 算子 → 随 decode 图捕获,回放时持续累加
-  └─ MPRuntime(..., plan_only=True) + bind_geometry
+  │  同时收集: local_to_global(bank 槽序→全局 id, 保留 inventory 序, 不排序)
+  │            inventories(全量逐层 inventory) / module_quant_types(逐层 ground truth)
+  │            routed_modules(AscendRoutedExperts 模块, 供 log2phy 挂载)
+  ├─ ring 模式: 共享计数器 counters[L, 本地专家](int64, device) + 双窗口 window[2][W,L,E]
+  ├─ ★ for row, weights: _patch_load_accounting(weights, counters[row] 行视图)
+  │     counted_apply = 原 apply 之后 moe_load[:n].add_(counts)   # 图内累加, 地址恒定
+  ├─ MPRuntime(..., plan_only) + bind_geometry
+  └─ 真实迁移分支(plan_only=False):
+       resident_mask 补齐(#2) → 逐层 FullFFNBankLayout(偏移按 bank 精度位图推导)
+       → ★位图 ground truth: 读本 rank gate_w4/down_w4(逐槽 mxfp4 位, 打包时写死)
+         + EP all_gather → 全 rank 确定性共享 slot_type(rank, layer, proj, slot)
+       → enable_real_migration(device_group, bank_getter, layout_getter, type_getter)
+       → executor.compat_checker = 字节兼容门(位图判定, 全 rank 一致)
+       → P2 索引同步默认关(UNSAFE 下保持线性基线, MP_EPLB_P2_SYNC=1 重开)
+       → driver._worker.enable_global_window_consistency(device_group)
+       → ★log2phy 挂载: 恒等张量 [全局专家] 附到全部 43 个 MoE 模块(#5 接线)
 ```
 
-`moe_load` 按**本地槽位**索引;慢环窗口按**全局逻辑专家 ID** 记账,转换在 runtime 层完成(链④)。量化类型映射 `_global_quant_types` 读 checkpoint `experts.json` 的 layer0 `w13_mxfp4` 列表;**w2 镜像 w13**(BankSlotTable 假设专家两投影同类型槽,真实混精权重不满足——plan_only 不迁移,仅影响成本估计)。
+量化类型:逐层逐投影(该权重 43 层 43 个不同 (w13,w2) 集合);**槽位字节几何的 ground truth 是 bank 位图**,加载 inventory/experts.json 仅用于定 arriving 专家尺寸与成本估计。
 
 ### 5.2 链②:负载采集(每步 forward,注入的包装内)
 
 ```
 counted_apply(hidden, group_list, group_list_type, swiglu_limit)
   ├─ result = 原始 apply(...)                           # 计算不变
-  └─ ★ counts = group_list 差分/直读 → moe_load.add_()   # 唯一新增,随图回放
+  └─ ★ counts = group_list 差分/直读 → moe_load.add_(counts)  # 行视图原地累加
 ```
 
-`moe_load` 即设计文档 C.5 的"原始量"(槽位逻辑专家的 token 行数);类型加权时间份额(EWMA)由慢环消费时折算,不在热路径乘斜率。
+`moe_load` 是共享计数器的行视图(本地槽位索引);类型加权时间份额(EWMA)由慢环消费时折算。
 
-### 5.3 链③:逐步 flush(主线程,异步、不阻塞)
-
-```
-MpEplbDriver.flush()                                    # eplb_mp_driver.py:117
-  ├─ stacked = runtime.stacked_local_loads()
-  │     torch.stack(43 层 moe_load) + 全部 zero_()       # 两个异步 device 算子,
-  │                                                      # 提交在当前(decode)stream,
-  │                                                      # stream 序保证下次回放读到清零计数
-  ├─ event.record()                                      # stack 之后再记录
-  └─ worker.submit(stacked, event)                       # 交给后台线程,立即返回
-```
-
-主线程在 flush 内**不同步设备**——已知剩余开销即 stack+zero 这两个 device 算子在 decode stream 排队(~5.8ms/步,43 层),见 §9。flush 在每个 `execute_model` 调用执行(**含 dummy/profile 步**):同步时代 flush 内含 EP-group all_gather,DP rank 对 dummy_run 判定不一致会造成集合错位死锁,故改无条件;异步版已无集合操作但保留了该语义(顺带让 dummy 负载被 EWMA 窗口平滑)。
-
-### 5.4 链④:异步窗口构建(后台线程,私有 stream)
+### 5.3 链③:ring flush(主线程,每步 2 个异步 device 算子)
 
 ```
-_AsyncFlushWorker._loop()                               # daemon 线程 "mp-eplb-async"
-  ├─ stream = torch.npu.Stream(device)                  # 懒建私有 stream
-  ├─ stream.wait_event(event)                           # 跨 stream 依赖:等 decode stream
-  │                                                      # 产出 stacked(只排序,不阻塞 CPU)
-  ├─ with torch.npu.stream(stream):
-  │     pinned.copy_(stacked, non_blocking=True)        # pinned staging buffer
-  ├─ stream.synchronize()                               # 只同步私有 stream
-  ├─ global_rows = pad_head + 本 rank 行 + pad_tail      # 零填充成全局形状(每 rank 只见
-  │                                                      # 本地行,其余为 0——无集合通信)
-  └─ runtime.feed_global_window(global_rows)
-        controller.record_step({expert: {layer: rows}}) # local→global 经 expert_slots
-        controller.on_step_begin(); on_step_end()
+MpEplbDriver.flush()                                    # 每个 execute_model 尾部, 含 dummy 步
+  ├─ _drain_device_commits()                            # 真实迁移: 见链⑥(每步一层)
+  └─ ring 模式:
+       window[row].copy_(counters); counters.zero_()     # 仅此两个 stream 序算子
+       row==W-1(窗口边界): window_free[buf]?
+         ├─ 是 → event.record + submit_window(双缓冲交替)
+         └─ 否 → 告警并丢弃该窗(绝不阻塞 decode)
+  (per_step 回退形态: stack(43)+zero+每步 submit_step, 即 v4)
 ```
 
-去集合化(各 rank 消费本地窗口)是同步时代 HCCL device_group all_gather error 4 → gloo cpu_group → 最终"彻底消除死锁面"的三步演化的终点;代价是 plan_only 下各 rank 的规划输入只有本 rank 负载真值。
-
-### 5.5 链⑤:慢环周期状态机(plan_only 门控)
+### 5.4 链④:窗口边界同步与全局一致性(后台线程,私有 stream)
 
 ```
-MPEplbController(plan_only=True)
-  PHASE_HEAT    _heat_steps() 步累计窗口 → _run_planning()
-  _run_planning():
-     逐层窗口 → loads/unit_costs → ReplicaAllocator(每 replica_replan_every 周期)
-              → TCSBPlanner.plan → moves 分层 → PHASE_MIGRATE
-     ★ 可观测日志(每 cycle):experts_active / total_rows / rank_loads /
-       top5_experts / moves / expected_cost
-  PHASE_MIGRATE(on_step_begin):
-     ★ plan_only → 直接 return(不 prepare/issue)
-  PHASE_MIGRATE(on_step_end):
-     ★ plan_only → 日志 "would migrate N move(s) across M layers" + _finish_cycle_plan_only()
-  _finish_cycle_plan_only():清窗口回 PHASE_HEAT,放置保持线性基线
-     (相同输入 → 各 rank 相同计划 → 将来切真实迁移时 rank 天然一致)
+_AsyncFlushWorker._loop()                               # daemon "mp-eplb-async"
+  window 提交(真实迁移, 全局一致模式):
+  ├─ stream.wait_event(event)                           # 等 decode stream 写完窗口
+  ├─ live_scatter_index(): 本地槽→逻辑专家(按存活 mirror; 缺失回退线性位置)
+  ├─ global_window[W,L,全局].index_copy_(2, 列索引, 本地窗口)
+  │    + EP all_reduce                                  # 各 rank 贡献互补列, 求和后
+  │                                                      # 每个 rank 拿到同一份全局负载
+  ├─ pinned D2H(non_blocking) + stream.synchronize()
+  └─ for 43 行: feed_global_window(行)                  # 慢环一次推进 43 步
+  per_step 提交(plan_only/回退): 位置零填充 → feed_global_window(单步)
 ```
 
-### 5.6 链⑥:真实迁移路径(已实现、被 plan_only 门住,未在生产流量上执行)
+### 5.5 链⑤:慢环周期状态机
 
 ```
-MigrationExecutor(migrator.py)                          # 两阶段提交,同 V1
-  prepare_layer:evict→swap→fill 排序,生成 P2POp(per-field 逻辑名)
-  HCCLCommBackend.issue(ops, layer, recv_ops)           # full_ffn_runtime.py:135
-     send:FullFFNBankSlicer.send_slices → 打包 bank 字节区间
-           (weight_offsets 变长切片 / row_scale 定长行 / table 定长槽)
-     recv:FullFFNStaging.slot(layer, staging_index) → dist.batch_isend_irecv
-  commit_layer:install(P1:staging→槽位 copy_) → placement 镜像 swap/fill/evict(P2)
-     → device_index_writer = MPRuntime._sync_device_indexes
-        (full_ffn_expert_ids / full_ffn_logical_slots 从主机镜像整体重建,
-         固定形状原地写值 → 已捕获 decode 图地址不变、内容生效)
+PHASE_HEAT    43 步累计窗口 → _run_planning()
+_run_planning():
+   loads/unit_costs(逐层窗口聚合) → ReplicaAllocator(每 replica_replan_every 周期)
+   → TCSBPlanner.plan(字节不兼容候选: 跳过并按对拉黑)
+   → ★units = 每 move × 全部 43 层交错((layer,[move]) 序列)
+     非末层 unit 包 _MoveCarrier(冻结 move 的影子, apply_mirror=False)
+   → 可观测日志(experts_active/rank_loads/top5/moves/expected_cost)
+PHASE_MIGRATE  每 on_step 消费一个 unit:
+   begin:  prepare_layer(兼容门→staging entry 分配→rank 对称 P2POp) + issue
+   end:    commit_layer → 计数(applied/skipped, 逐层日志)
+   units 尽 → migrate done 日志 → _finish_cycle(清窗口回 HEAT)
+plan_only 门控: migrate 相直接记 "would migrate" 并 _finish_cycle_plan_only
 ```
 
-> 该链的三个已知断点(真实迁移启用前必须补)见 §11:#2 resident_mask 缺失、#3 spare 容量内核 NaN、#5 w2 类型映射。
+### 5.6 链⑥:真实迁移执行链(双流 + 延迟设备提交)
+
+```
+prepare_layer(migrator.py):
+   evict→swap→fill 排序; ★compat_checker(位图)不过 → 整 move 丢弃(日志)
+   staging: 每(move,投影)1 个全量 entry(weight+table+row_scale)
+   _ops_for_field: rank 对称(send/recv 两侧配对, P2POp 携带 src_slot)
+issue → HCCLCommBackend.issue(migration stream, 全程与 decode 重叠):
+   send: FullFFNBankSlicer(位图 layout 字节区间, 优先 op.src_slot)
+   recv: 分代 staging 池(增长重绑=新代, 记录 last_generation)
+commit_layer(后台线程):
+   comm.wait(失败→状态机回退 WAITING, 该层丢弃)
+   → ★延迟设备提交队列: (layer, install_plan+代, index_syncs) 入队, 不直接写设备
+   → placement 镜像变更仅在 move 的末层 unit(MoveCarrier 门控)
+drain(主线程 flush 内, decode stream 步间隙, 每步一层):
+   decode 等 transfer-done 事件 → drain_device_commits(1 层)
+   → install: staging→槽位 copy_(按槽尺寸前缀, underrun 响亮跳过)
+   → P2 索引刷新(默认关) → 记 install-done 事件(migration 流等它再发下周期)
+   → ★周期完全落位(pending==0 且离开 migrate 相)才重建 log2phy
+     (logical→physical = rank*local+slot), token 经 topk_ids=log2phy[...] 重定址
+```
 
 ---
 
@@ -262,30 +276,31 @@ MigrationExecutor(migrator.py)                          # 两阶段提交,同 V1
 ## 7. 端到端调用链图
 
 ```
-                    ┌───────── 加载期(driver 创建,仅 dynamic 模式)─────────┐
-run_pd_w2a8_eager_graph.sh -- EPLB_MODE/EPLB_OPTIONS → D 侧 worker 环境变量
-   ─▶ NPUModelRunner.load_model 尾 ─ create_mp_eplb_driver
-        ─▶ ★_patch_load_accounting(每层 moe_load + 包装 apply)
-        ─▶ MPRuntime(plan_only=True) ─ controller.bind_geometry
-                    └──────────────────────────────────────────────┘
-                    ┌───────── 每步 forward(decode 图内)──────────────┐
-router/dispatcher(基线) ─▶ counted_apply
-   ─▶ 原始 GS32 投影(基线, identity routes)
-   ─▶ ★moe_load.add_(counts)                # 随图捕获/回放累加
-                    └──────────────────────────────────────────────┘
-                    ┌───────── 每步 execute_model 返回前(主线程)───────┐
-driver.flush() ─▶ ★stack(43 层)+zero(异步 device 算子) + event.record
-              ─▶ submit(staged, event) → 后台线程
-                    └──────────────────────────────────────────────┘
-                    ┌───────── 后台线程(私有 stream, plan_only)────────┐
-wait_event → pinned D2H(non_blocking) → global_rows(零填充)
-   ─▶ controller.record_step → on_step_begin/end
-   ─▶ heat 满:ReplicaAllocator + TCSBPlanner(逐 cycle 日志)
-   ─▶ migrate:plan_only → 只记 "would migrate" → 清窗口回 heat
-                    └──────────────────────────────────────────────┘
-  (真实迁移形态,当前被 plan_only 门住:
-   prepare_layer → HCCL batch_isend_irecv(bank 字节区间) → install(P1)
-   → placement 镜像 + ★_sync_device_indexes(P2) → SplitTable.refresh_weights)
+                ┌──────── 加载期(driver 创建, 仅 dynamic)──────────────┐
+serve 脚本 EPLB_MODE/EPLB_MIGRATE/PROF_DIR_* → D 侧 worker 环境变量
+ ─▶ create_mp_eplb_driver
+     ├─ ★共享计数器+双窗口(ring) / ★_patch_load_accounting(行视图)
+     ├─ 真实迁移: 位图 all_gather + layouts + compat 门 + HCCL backend
+     └─ ★log2phy 恒等张量 → 43 个 MoE 模块(#5)
+                └────────────────────────────────────────────────┘
+                ┌──────── 每步 forward(decode 图内)──────────────┐
+router → topk_ids ──(迁移翻转后)──▶ log2phy[topk_ids] 重定址
+counted_apply: 原 GS32 投影 + ★moe_load.add_(counts)
+                └────────────────────────────────────────────────┘
+                ┌──────── 每步 execute_model 尾(主线程, decode 流)──┐
+flush():
+ ★window[row].copy_(counters) + counters.zero_()        # 2 个异步算子
+ 边界: submit_window(双缓冲, 占用则丢)
+ ★drain(1 层): 等 done 事件→install(槽前缀)→记 install-done→
+   周期落位才重建 log2phy
+                └────────────────────────────────────────────────┘
+                ┌──────── 后台线程(私有 stream)─────────────────────┐
+window: wait_event → 按存活 mirror 散射到逻辑专家列
+ → ★EP all_reduce(全局一致) → pinned D2H → 43 步喂慢环
+per_step 回退: 位置零填充 → 单步喂入
+ 慢环: HEAT 43 步 → planning(禁配对+units 全层) → MIGRATE 逐 unit
+   issue(migration stream, P2P 配对) → commit(wait→延迟队列)
+                └────────────────────────────────────────────────┘
 ```
 
 ---
@@ -477,7 +492,7 @@ TPOT 45.6→51.4ms,104 cycle 正常运行 0 失败;残余 ~5.8ms 归因主线程
 ## 10. 测试与验证
 
 ```bash
-# 本仓 CPU 单测(47 用例):
+# 本仓 CPU 单测(74 用例):
 PYTHONPATH=/usr/local/python3.11.10/lib/python3.11/site-packages \
   /usr/bin/python3 -m pytest tests/eplb_mp -q
 
