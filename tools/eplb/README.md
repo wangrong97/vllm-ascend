@@ -57,3 +57,12 @@ tools/eplb/
 - **采集默认走 NPU tensor 不落盘**：expert_counter 的计数在设备上累加，flush/退出时才 D2H。
 - **输出目录**默认落在 `output/` 或指定 `--out`；PD 采集按 `prefill/`、`decode/` 分侧。
 - 进度跟踪与实验断点续跑见 `docs/eplb/experiment_progress.md`。
+
+## bring-up 采集编排(2026-11-26 入库)
+
+| 脚本 | 用途 |
+| --- | --- |
+| `eval/run_overnight_pd8.sh` | 一键续跑链:清场→等 8 卡空闲→dynamic(32 条触发迁移+4 轮正确性门→通过才 profiling)→off→uniform;日志 `output/overnight_pd8_*.log` |
+| `eval/pd8_group.sh <tag> <eplb_mode> <migrate 0|1>` | 单组采集:清场→起服→就绪→对话快检→profiling 窗口→trace/cycle 归档→停服 |
+| `eval/prof_capture.sh` | profiling 窗口:start_profile→64 条 GSM8K→stop→trace 落盘轮询+cycle 日志提取汇总 |
+| `collect/verify_conv.py [rounds]` | 对话正确性门:8 道已知答案算术题×N 轮,经 proxy:8000,FULL 对才过 |
