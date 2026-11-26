@@ -21,6 +21,7 @@
 9. [性能验证结论(v1–v4 四轮)](#9-性能验证结论v1v4-四轮)
 10. [测试与验证](#10-测试与验证)
 11. [已知边界与接线 TODO](#11-已知边界与接线-todo)
+12. [真实搬运 bring-up 修复台账(2026-11-23 ~ 11-25)](#12-真实搬运-bring-up-修复台账2026-11-23--11-25)
 
 ---
 
@@ -494,7 +495,7 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 
 | # | 项 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| 1 | `plan_only` → 真实迁移切换 | **门已放开(2026-11-23,外部可配)且已上真机 bring-up(2026-11-24,三轮)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)+ `MP_EPLB_MIGRATE_UNSAFE=1` 生效。bring-up 实测:服务全程存活、ring flush 零异常、profiling trace 落档(P=1274/D=14220 文件);**抓到并修复 3 个真 bug**——① `get_ep_group()` 返回 GroupCoordinator 需取 `.device_group`;② issue/wait 失败会楔死状态机(现失败即回退 WAITING,单窗丢弃不级联);③ mxfp4 bundle 无 row_scale 字段致 split-entry staging 池索引错位(irecv 拿到 None)——已改为每(move,投影)单一全量 entry(weight+table+row_scale)。**新发现的硬阻塞:各 rank 只看本地窗口独立规划 → 计划分歧 → P2P 收发不配对 → HCCL 未完成 op 卡死 decode(实测 EngineCore shm 广播超时、NPU util=0)** | 正式可用前需:①**全局计划一致性**(规划前 all_reduce 窗口,或 rank0 规划+广播——DeepInfer 形态)+ ②#3/#5/#6;另 staging 容量语义已修(容量=entry 数,1 move=2 entry,controller 传 `max(4, 2×n_stage)`),staging 池跨层共享(几何一致,显存 O(单层)) |
+| 1 | `plan_only` → 真实迁移切换 | **门已放开且经 16 轮真机 bring-up(2026-11-23~25,台账见 §12)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)+ `MP_EPLB_MIGRATE_UNSAFE=1`。已证:全局窗口一致(4 rank 计划逐位一致)、P2P 全配对、字节真实搬动(cycle applied=22)、恒等 remap 下 48/48 对话全对;槽位类型 ground truth 已改从 bank 精度位图读取。执行链:规划(全层 units)→ migration stream P2P → 分代 staging → decode 流步间隙逐层 install → log2phy 周期落位后翻转 | 迁移后对话正确性门 + 三组 profiling 因 11-25 16:04 会话切断未跑完;combine 侧 expert_map 语义为观察项 |
 | 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
 | 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
 | 4 | w2 类型映射 | **已修(2026-11-25 bring-up)**:类型表 per-projection + per-layer(该权重 43 层有 43 个不同 (w13,w2) 集合),ground truth 取自加载 inventory(`layer.vq2a8_quant_types`,bank 即按它打包),experts.json 仅兜底;placement mirror 改为单槽索引 + 槽位类型对模型,字节不兼容 move 在 prepare 阶段被确定性过滤 | planner cost 估计仍用 layer0 全局近似(仅影响决策质量,不影响正确性) |
@@ -507,6 +508,44 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | 11 | hash 层 | 按 C5 排除,白名单过滤在接线层实现 | 不变 |
 | 12 | perf 产物归档缺口 | v1–v3 的 torch profiler trace、**D 侧 serve 日志(含逐 cycle 负载观测)**均未随编排归档;v4 仅 SUMMARY 汇总,逐请求明细未留存。§9 的 1.15× 热点 / 8–28 moves 只有汇总结论,per-cycle 负载序列(top5_experts/rank_loads 时间演化)不可复原 | 复现需重跑;两条链路均已补齐(2026-11-23,未实测):①日志落档——`run_eplb_perf_gsm8k.sh` 归档 proxy 快照 + `mp_eplb_cycles.log` 逐 cycle 提取 + `mp_eplb_load_summary.txt` 汇总 + 缺失守门;②profiling——serve 脚本新增 `PROF_DIR_P/PROF_DIR_D/PROF_WITH_STACK` 可选插槽(注入 `--profiler-config`,不设零开销),perf 编排 `EPLB_PERF_PROF=1` 外部开启(压测窗口 start/stop + trace 落 `profiling/{P,D}` + 空守门) |
 
-**当前已交付并真机验证**:算法层全部逻辑 + 异步 plan-only 慢环(记账→flush→异步窗口→规划→可观测日志)在生产 PD 流量上稳定运行;真实迁移的门已放开(#1,bring-up 形态,`EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1`),P1 传输/install/P2 索引链路已按生产 bank schema 接通但**未上真机**——首次启用先用 32 对话 smoke 验证不崩,再核对迁移后 `[mp-eplb] plan-only`→`LayerCommitResult` 日志;#3/#5/#6 完成前输出不保证正确。
+**当前已交付并真机验证**:算法层全部逻辑 + 异步 plan-only 慢环在生产 PD 流量稳定运行;真实搬运执行链经 16 轮 bring-up 全线打通(字节落位、4 rank 一致、恒等 remap 下对话 48/48),剩余验证=迁移触发后的正确性门与三组 profiling 采集(编排脚本就绪,见 §12.2)。
 
-另注:异步 worker 的 local→global 负载翻译按线性基线位置补零(`eplb_mp_driver.py` `pad_head/pad_tail`),真实迁移发生放置偏移后需改为按存活放置镜像翻译(随 #5 一起改)。
+另注:异步 worker 的 local→global 负载翻译**已改按存活放置散射**(11-25):环形窗口先按 mirror 把本地槽计数散射到逻辑专家列再 all_reduce,迁移后记账不漂;线性位置补零仅作 mirror 缺失时的回退。
+
+---
+
+## 12. 真实搬运 bring-up 修复台账(2026-11-23 ~ 11-25)
+
+> 真机迭代三阶段:①11-23 8 卡 PD 三轮(commit `e02750e73`)→ ②11-24 后四卡单实例十二轮(`c2a0a147e`)→ ③11-25 全天(上午等卡期完成正确性前置 `33c3c4fc8`,下午 8 卡 PD 六轮 `7621e4570`+`f3ee2be19`)。累计 **16 个真机 bug**,全部修复并配回归测试(CPU 47→74)。11-26 会话恢复后无新修复。
+
+### 12.1 Bug 台账
+
+| # | 日期/形态 | 真机症状 | 根因 | 修复 |
+| --- | --- | --- | --- | --- |
+| A | 11-23 PD R2 | `Group ... is not registered`×4 | `get_ep_group()` 返回 vllm GroupCoordinator,`dist.P2POp` 要 torch ProcessGroup | 取 `.device_group` |
+| B | 11-23 PD R2 | `Previous layer commit still in flight`×188 级联 | issue/wait 失败楔死状态机于 READY/TRANSFERRING | 失败即回退 WAITING,该层 move 丢弃不级联 |
+| C | 11-23 PD R3 | irecv 拿到 None tensor(TypeError) | mxfp4 bundle 无 row_scale 字段 → split-entry staging 池索引错位 | 每(move,投影)单一全量 entry(weight+table+row_scale) |
+| — | 11-23 PD R1 | applied=0,moves 全被容量守门丢(1215 次) | `n_stage=2` 被当 staging 容量,1 move 需 4 entry | 容量=entry 数,controller 传 `max(4, 2×n_stage)`;池跨层共享 |
+| D | 11-24 单机 R1 | install 时 `'NoneType' has no attribute 'items'` | SWAP 的 dst rank 从未生成 expert_id 的 recv → 池未绑定 | ops 按 rank 完全对称(收发两端配对,测试锁定) |
+| E/G | 11-24 单机 R2-3 | `w2/mxfp4 slot N disagrees with w13`(swap/fill/evict) | placement 变更假定两投影同槽同类型 | **重写为 bank 真实模型**:单槽索引/每投影类型表/固定槽位 (w13,w2) 类型对/四表皆空=空位;不兼容 move 抛 ValueError 记 skipped |
+| F | 11-24 单机 R2 | `aclnnInplaceCopy 107001`(install 拷贝形状不匹配) | w2 类型镜像 w13,而真权重 w13-mxfp4 仅 4 个、w2-mxfp4 61 个(逐投影集合不同) | 类型表 per-projection |
+| F2 | 11-24 单机 R4 | 同上仍现 | **43 层有 43 个不同 (w13,w2) 类型集合**,layer0 代表全层错误 | 类型表 per-layer,ground truth 取加载 inventory(`layer.vq2a8_quant_types`),experts.json 仅兜底 |
+| H | 11-24 单机 R5 | 全请求超时挂死(shm 广播超时、util=0) | 兼容判定用本 rank layout → 各 rank 结论分歧 → 单边跳过 → P2P 不配对 → wait 楔死 + drain 阻塞 decode | 判定改为全局确定性(全局类型表+线性算术,后改位图) |
+| I | 11-24 单机 R4 | 同 107001 | 外来专家不在本 rank `_global_of` → recv 定尺寸回退池类型 → 不对称 w2 缓冲错尺寸 | slicer 注入全局 type_getter |
+| J | 11-24 单机 R6 | 同 107001 | staging 池增长重绑换掉缓冲,而 decode 侧 drain 滞后持有旧代数据 | 池分代,install 锁定 commit 时捕获的代 |
+| K | 11-24 单机 R7-9 | `incorrect dimension 8388608` | 池 entry 按 element-wise max 定尺寸,vq2 move 的缓冲可为槽区 2 倍 | install 按槽尺寸拷贝前缀(underrun 守卫) |
+| **结构** | 11-25 上午(等卡) | (前置审查发现) | move 只在**一个层**执行(`index % 43` 轮转),镜像与 42 个 bank 自相矛盾;且各 rank 独立规划分歧(R3 挂死根因);路由未接 #5 | ①units:每 move × 全部 43 层交错摊销 ②全局窗口 all_reduce(散射到逻辑专家列后求和) ③**log2phy 路由重映射**:D 侧挂恒等张量,周期完全落位后按 mirror 重建,`topk_ids=log2phy[topk_ids]` 重定址;swap 改单调用完整交换 |
+| L | 11-25 PD R1 | 启动 profile run 即 `aclnnMoeInitRoutingV3 107001` | remap gather 把 topk_ids 拓宽为 int64,内核拒收 | cast 回 router 原 dtype |
+| M | 11-25 PD R2 | `swap byte-incompatible` 穿透 worker(192 窗丢弃) | planner 直接在候选上调 swap(),字节兼容 ValueError 无人接 | planner 跳过并按对拉黑(banned per plan run) |
+| N | 11-25 PD R3 | `send op for absent expert N` | 全层 units 下共享 mirror 首个 unit 后已更新,后续 unit 源槽查找落空 | P2POp 携带 move 解析出的 src_slot;mirror 仅在 move 的**最后一个 unit** 变更(冻结 ExpertMove 用 _MoveCarrier 影子) |
+| O | 11-25 PD R4 | `install underrun`(槽区 4M vs staged 2M)w2 | bank 槽 i 装的是 **inventory 序**的第 i 个专家(`global_ids[i]`≠`start+i`),driver 还曾 `sorted()` 该映射 | 先改:保留 inventory 序 + 导出全量 inventory;**O-2 终修:槽位类型 ground truth 直接读 bank 精度位图**(`gate_w4`/`down_w4`,逐槽 1 bit,打包时写死)——本 rank 读位图 + EP all_gather 全 rank 确定性共享;layout 偏移按位图推导。underrun 改为响亮跳过不杀服 |
+
+### 12.2 验证状态(截至 11-26)
+
+| 已证 | 未证(中断点) |
+| --- | --- |
+| 恒等 remap 阶段 **48/48 对话全对**、服务存活(11-25 15:0x) | 迁移触发后的对话正确性门(64 条负载驱动 → verify_conv) |
+| 迁移真实执行:cycle applied=22(11-25 15:21,4 rank 一致) | 位图版(O-2)起服后 16:01 干净存活 3 分钟,**负载未驱动即被会话切断** |
+| 位图版起服干净:driver created + remap armed,无 validity/107001 | profiling 采集(dynamic/off/uniform 三组)全部未执行 |
+
+产物:`output/eplb_pd8_eplb_1125/pd.log`(11-25 全天 16 轮现场)、`output/eplb_migrate_bringup_1124/`(11-23/24 现场)、`output/eplb_single_debug_1125/`(11-24 单机 12 轮)。
