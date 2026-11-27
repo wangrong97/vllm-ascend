@@ -1,10 +1,11 @@
 # 混精 EPLB(VQ2A8 × 冗余专家 × token 分流)实现说明:修改逻辑、调用链与开关
 
 > 对应设计文档:`/mnt/share/w00608002/work/eplb/EPLB混精结合_规划与权重搬运算法设计.md`
-> 代码基线:分支 `eplb_export_mix_precision_v0.30.0_1119`(bring-up 后 HEAD,2026-11-26;流程现状见 §5/§7,修复台账见 §12)
-> 实现包:`vllm_ascend/eplb/mp/`(9 文件);运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`;测试:`tests/eplb_mp/`(74 用例)
+> 代码基线:分支 `eplb_export_mix_precision_v0.30.0_1119`(端到端闭合后 HEAD,2026-11-27;流程见 §5/§7,修复台账见 §12)
+> 实现包:`vllm_ascend/eplb/mp/`(9 文件);运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`;测试:`tests/eplb_mp/`(78 用例)
 > 本文回答三个问题:**改了什么、怎么被调用、开关如何让修改生效/失效**。
-> 性能验证结论(2026-11-18~19 四轮采集)见 §9;产物在 `output/eplb-perf-1118-1500/`。
+> 性能验证:v1–v4 四轮(plan_only 时代)见 §9;真实迁移三组采集(off/uniform/dynamic,2026-11-27)见 §12.3–12.4,产物在 `output/eplb_pd8_eplb_1125/`。
+> **当前状态:混精 EPLB 端到端闭合(2026-11-27)**——类型感知选型 → 真实字节搬运 → 迁移前后对话全对 → 服务不挂 → 三组 profiling 落袋。
 
 ---
 
@@ -21,7 +22,7 @@
 9. [性能验证结论(v1–v4 四轮)](#9-性能验证结论v1v4-四轮)
 10. [测试与验证](#10-测试与验证)
 11. [已知边界与接线 TODO](#11-已知边界与接线-todo)
-12. [真实搬运 bring-up 修复台账(2026-11-23 ~ 11-25)](#12-真实搬运-bring-up-修复台账2026-11-23--11-25)
+12. [真实搬运 bring-up 修复台账与最终验证(2026-11-23 ~ 11-27)](#12-真实搬运-bring-up-修复台账与最终验证2026-11-23--11-27)
 
 ---
 
@@ -550,10 +551,10 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 
 | # | 项 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| 1 | `plan_only` → 真实迁移切换 | **门已放开且经 16 轮真机 bring-up(2026-11-23~25,台账见 §12)**:`MP_EPLB_PLAN_ONLY=0`(serve 层 `EPLB_MIGRATE=1`)+ `MP_EPLB_MIGRATE_UNSAFE=1`。已证:全局窗口一致(4 rank 计划逐位一致)、P2P 全配对、字节真实搬动(cycle applied=22)、恒等 remap 下 48/48 对话全对;槽位类型 ground truth 已改从 bank 精度位图读取。执行链:规划(全层 units)→ migration stream P2P → 分代 staging → decode 流步间隙逐层 install → log2phy 周期落位后翻转 | 迁移后对话正确性门 + 三组 profiling 因 11-25 16:04 会话切断未跑完;combine 侧 expert_map 语义为观察项 |
+| 1 | `plan_only` → 真实迁移切换 | **✅ 端到端闭合(2026-11-27)**:`EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1` 生效形态经全链真机验证——类型感知 planner(`d266eddf2`,swap/fill 候选先过槽位类型对)→ 全层 units 迁移(cycle 逐层 50 applied)→ gloo 控制面聚合(`458bbc89b`,楔死根因修复,DP 非锁步下 device all_reduce 与图内 all2all 顺序错配)→ migration stream P2P + 分代 staging + decode 流步间隙 install → log2phy 周期落位翻转。dynamic/uniform 迁移后对话 **32/32+8/8 全对**、五轮负载零挂;三组 profiling(P+D 双侧 17~18G/组)已采 | 待办:UNSAFE 门摘除前的 #3/#5 深化、combine 侧 expert_map 观察项、性能对比分析(数据已齐) |
 | 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
 | 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
-| 4 | w2 类型映射 | **已修(2026-11-25 bring-up)**:类型表 per-projection + per-layer(该权重 43 层有 43 个不同 (w13,w2) 集合),ground truth 取自加载 inventory(`layer.vq2a8_quant_types`,bank 即按它打包),experts.json 仅兜底;placement mirror 改为单槽索引 + 槽位类型对模型,字节不兼容 move 在 prepare 阶段被确定性过滤 | planner cost 估计仍用 layer0 全局近似(仅影响决策质量,不影响正确性) |
+| 4 | w2 类型映射 | **已修(2026-11-25 bring-up)**:类型表 per-projection + per-layer(该权重 43 层有 43 个不同 (w13,w2) 集合),ground truth 取自加载 inventory(`layer.vq2a8_quant_types`,bank 即按它打包),experts.json 仅兜底;placement mirror 改为单槽索引 + 槽位类型对模型,字节不兼容 move 在 prepare 阶段被确定性过滤 | **planner 已类型感知(2026-11-27,`d266eddf2`)**:swap/fill 候选先过槽位类型对,不再浪费 K 预算在被拒对上;cost 估计仍用 layer0 全局近似(仅决策质量) |
 | 5 | dispatcher 非线性路由 | **bring-up 形态已接线(2026-11-25)**:复用 v1 `log2phy` 钩子——driver 在 D 侧每个 MoE 模块挂共享恒等张量,迁移周期完全落位后(pending==0 且离开 migrate 相)按存活 mirror 重建值,`topk_ids=log2phy[topk_ids]` 把迁移专家的 token 重定址到新 (rank,slot);图捕获安全(值更新);P 侧无 driver 保持线性 | 待 8 卡 PD 实测对话正确性;combine 侧 expert_map 语义未动(assist 驱动,观察项) |
 | 6 | 快环 `SplitTable` 查表插入 routed_experts 路由后 | 算法与单测完成,管线插入待接 | 依赖 #1/#5 |
 | 7 | EP dispatch 路径 validity 失败 | `npu_moe_distribute_dispatch_v2` 路径 43/43 失败(identity 路由直测 PASS;e5e295a1b 已知未解,根因锁定 dispatch 输出) | 影响 dispatch 形态,all2all 形态不受阻 |
@@ -569,7 +570,7 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 
 ---
 
-## 12. 真实搬运 bring-up 修复台账(2026-11-23 ~ 11-25)
+## 12. 真实搬运 bring-up 修复台账与最终验证(2026-11-23 ~ 11-27)
 
 > 真机迭代三阶段:①11-23 8 卡 PD 三轮(commit `e02750e73`)→ ②11-24 后四卡单实例十二轮(`c2a0a147e`)→ ③11-25 全天(上午等卡期完成正确性前置 `33c3c4fc8`,下午 8 卡 PD 六轮 `7621e4570`+`f3ee2be19`)。累计 **16 个真机 bug**,全部修复并配回归测试(CPU 47→74)。11-26 会话恢复后无新修复。
 
@@ -621,3 +622,20 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | 遗留 | dynamic 的 planner 出 3 swap/周期全被字节门拦(30 skips)——**planner 尚非类型感知**,选型时不知目标槽类型;uniform 可迁移印证门与执行链正确 |
 
 产物:`output/eplb_pd8_eplb_1125/{off,uniform_migrated,dynamic_migrated}/`(三组完整 profiling:P+D 双侧各 1.2k/13~14k 文件,17~18G/组;dynamic_migrated 含类型感知 planner 后的 50 层真实迁移 + 迁移前后对话全对)。另:类型感知 planner(`d266eddf2`,swap/fill 候选先过槽位类型对)使 dynamic 在同负载下从"3 swap/周期全被拦"变为真实迁移,验证序列与 gloo 修复轮相同(rc=0 ×2 载、迁移后 32/32+8/8、零异常)。原始日志:`pd.log`(11-25 全天 16 轮现场)、`output/eplb_migrate_bringup_1124/`(11-23/24 现场)、`output/eplb_single_debug_1125/`(11-24 单机 12 轮)。
+
+### 12.4 端到端闭合与三组采集(2026-11-27 17:31,最终)
+
+**验证链(每步真机通过)**:
+
+| 步骤 | dynamic(混精感知) | uniform(标准) | off(基线) |
+| --- | --- | --- | --- |
+| 楔死负载复现 | rc=0 ×2 轮,零 hang | rc=0 ×2 轮 | rc=0(对照) |
+| 真实迁移 | **50 units applied**(类型感知后;修复前 30 skip/0 applied) | 50 units applied | — |
+| 迁移后对话 | **32/32 + 8/8** | 32/32 + 16/16 | 8/8 |
+| profiling | P=1304 + D=14086(18G) | P=1282 + D=14580(18G) | P=1244 + D=13830(17G) |
+
+**三项收尾提交**:楔死根因修复 `458bbc89b`(gloo 控制面)、类型感知 planner `d266eddf2`(swap/fill 候选过滤)、文档 `fd6fed5ce`。CPU 测试 78 绿。
+
+**性能数据基础(待分析)**:三组同负载(GSM8K 64 条)同口径、双侧完整、均在"迁移真实发生 + 服务健康"状态下采集——可做 ①off↔EPLB 开销对比(记账+搬运成本)、②dynamic↔uniform 混精感知差异两维分析。off 基线 TPOT 27.9ms(59s/64 条)。
+
+**剩余边界**(非阻塞,见 §11):#3 spare 容量(R=0 swap-only 规避中)、#5 深化(combine expert_map)、#6 快环 SplitTable、#7 dispatch validity、UNSAFE 门摘除(输出正确性已验,摘门需 #3/#5 完成以支持非 swap 场景)。
