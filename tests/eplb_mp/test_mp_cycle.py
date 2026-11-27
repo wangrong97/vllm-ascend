@@ -1022,3 +1022,28 @@ class TestRoutingRemapRebuild:
         assert remap[1].item() == 0 * 8 + 3   # expert 1 now at rank0 slot3
         assert remap[0].item() == 0           # untouched stays identity
         assert remap[9].item() == 9           # foreign-rank expert untouched
+
+
+class TestCpuControlPlaneScatter:
+    """11-27 wedge fix: window aggregation moved to gloo/CPU — the CPU-side
+    scatter must mirror the device semantics (positional and live-placement)."""
+
+    def test_positional_scatter_matches_device_form(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import (
+            scatter_local_to_global, scatter_local_to_global_cpu,
+        )
+
+        gw_dev = torch.zeros(2, 2, 8, dtype=torch.int64)
+        local = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.int64)
+        scatter_local_to_global(gw_dev, local, start=4)
+        gw_cpu = torch.zeros(2, 2, 8, dtype=torch.int64)
+        scatter_local_to_global_cpu(gw_cpu, local, None, start=4)
+        assert torch.equal(gw_dev, gw_cpu)
+
+    def test_live_scatter_by_logical_index(self):
+        from vllm_ascend.worker.v2.eplb_mp_driver import scatter_local_to_global_cpu
+
+        gw = torch.zeros(1, 1, 8, dtype=torch.int64)
+        local = torch.tensor([[[5, 7]]], dtype=torch.int64)  # slots 0,1
+        scatter_local_to_global_cpu(gw, local, scatter_index=[3, 6])  # logical 3,6
+        assert gw[0, 0].tolist() == [0, 0, 0, 5, 0, 0, 7, 0]

@@ -41,6 +41,25 @@ import torch
 from vllm.logger import logger
 
 
+def scatter_local_to_global_cpu(
+    global_cpu: torch.Tensor, local_cpu: torch.Tensor, scatter_index=None, start: int = 0
+) -> None:
+    """CPU-side scatter of one rank's local window into the global layout.
+
+    Baseline-style control plane (bring-up 11-27 wedge fix): window
+    aggregation runs on gloo/CPU tensors, physically disjoint from the HCCL
+    links the decode-stream graph all2all uses, so no stream/ordering
+    interaction is possible. ``scatter_index`` maps local slot -> LOGICAL
+    expert under the live placement mirror (None -> linear positional slice).
+    """
+    if scatter_index is None:
+        width = local_cpu.shape[-1]
+        global_cpu[..., start : start + width].copy_(local_cpu)
+    else:
+        columns = torch.as_tensor(scatter_index, dtype=torch.long)
+        global_cpu.index_copy_(2, columns, local_cpu)
+
+
 def scatter_local_to_global(global_window: torch.Tensor, local_window: torch.Tensor, start: int) -> None:
     """Copy one rank's local expert columns into its slice of the global layout.
 
@@ -98,14 +117,21 @@ class _AsyncFlushWorker:
         return self._window_free.get(buffer_id, True)
 
     def enable_global_window_consistency(self, group) -> None:
-        """All_reduce ring windows across the EP group at each boundary.
+        """Aggregate ring windows across the EP group on the CONTROL plane.
 
         Real migration requires every rank to plan from the SAME global load
         view (bring-up round 3: rank-local windows produced divergent plans ->
-        unmatched P2P -> HCCL wedged the device). Each local window is
-        scattered into its rank slice of a global-layout buffer, summed across
-        ranks on the private stream, then fed whole — deterministic planners
-        then emit identical moves on every rank, so sender/receiver ops pair.
+        unmatched P2P). Deterministic planners then emit identical moves on
+        every rank, so sender/receiver ops pair.
+
+        11-27 wedge fix (baseline `collect_global_load_stats` discipline): the
+        aggregation runs on gloo/CPU — D2H the local window first, scatter on
+        CPU pinned memory, all_reduce on the (gloo) group — because a
+        device-group all_reduce issued from this private stream at rank-local
+        times deadlocks against the decode graph's all2all on the same HCCL
+        communicator (DP ranks are NOT lockstep, so per-rank issue order
+        diverges). HCCL stays reserved for the migration P2P, which is issued
+        in identical deterministic plan order on every rank.
         """
         import torch.distributed as dist
 
@@ -160,38 +186,31 @@ class _AsyncFlushWorker:
                     stream.wait_event(event)
                 consistency = getattr(self, "_consistency", None)
                 if kind == "window" and consistency is not None:
-                    if global_window is None:
+                    # Control-plane aggregation (baseline discipline): D2H the
+                    # LOCAL window on the private stream, then scatter+reduce
+                    # on CPU via gloo — never touches the HCCL communicator
+                    # the decode-graph all2all lives on.
+                    if pinned is None or pinned.shape != payload.shape:
+                        pinned = torch.empty(
+                            payload.shape, dtype=payload.dtype,
+                            device="cpu", pin_memory=True,
+                        )
+                    with torch.npu.stream(stream):
+                        pinned.copy_(payload, non_blocking=True)
+                    stream.synchronize()
+                    if global_window is None or global_window.shape[0] != payload.shape[0]:
                         global_window = torch.zeros(
                             payload.shape[0], payload.shape[1], consistency["total_n"],
-                            dtype=payload.dtype, device=payload.device,
+                            dtype=payload.dtype, device="cpu",
                         )
                     scatter_index = live_scatter_index()
-                    with torch.npu.stream(stream):
-                        global_window.zero_()
-                        if scatter_index is None:
-                            scatter_local_to_global(
-                                global_window, payload, consistency["start"]
-                            )
-                        else:
-                            # Scatter each local slot's counts to its LIVE
-                            # logical expert column so the all_reduce sums
-                            # per-LOGICAL-expert load regardless of placement.
-                            columns = torch.as_tensor(
-                                scatter_index, dtype=torch.long, device=payload.device
-                            )
-                            global_window.index_copy_(
-                                2, columns, payload
-                            )
-                        self._dist.all_reduce(global_window, group=consistency["group"])
-                        if pinned is None or pinned.shape != global_window.shape:
-                            pinned = torch.empty(
-                                global_window.shape, dtype=global_window.dtype,
-                                device="cpu", pin_memory=True,
-                            )
-                        pinned.copy_(global_window, non_blocking=True)
-                    stream.synchronize()
+                    global_window.zero_()
+                    scatter_local_to_global_cpu(
+                        global_window, pinned, scatter_index, consistency["start"]
+                    )
+                    self._dist.all_reduce(global_window, group=consistency["group"])
                     # Rows are already in global layout: feed directly.
-                    for step_rows in pinned.tolist():
+                    for step_rows in global_window.tolist():
                         self.runtime.feed_global_window(step_rows)
                     self._window_free[buffer_id] = True
                     continue
@@ -743,7 +762,18 @@ def create_mp_eplb_driver(model_runner):
         flush_mode=flush_mode, counters=counters, window_pair=window_pair,
     )
     if not plan_only:
-        driver._worker.enable_global_window_consistency(ep_group)
+        # Control-plane group: prefer the EP coordinator's gloo cpu_group
+        # (baseline discipline); fall back to the device group only when no
+        # CPU counterpart exists.
+        control_group = getattr(get_ep_group(), "cpu_group", None)
+        if control_group is None:
+            control_group = ep_group
+            logger.warning(
+                "[mp-eplb] EP group has no cpu_group; window aggregation falls "
+                "back to the DEVICE group (wedge-risk form) "
+                "- check parallel state init"
+            )
+        driver._worker.enable_global_window_consistency(control_group)
         # Routing remap (#5 wiring via the existing v1 log2phy hook): tokens
         # for a migrated expert are re-addressed to its new (rank, slot) by
         # `topk_ids = log2phy[topk_ids]` in AscendRoutedExperts. One shared
