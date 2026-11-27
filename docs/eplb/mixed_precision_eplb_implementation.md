@@ -620,4 +620,4 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | profiling | uniform 健康态采集:P=1282 + **D=14580**(18G,双侧齐全) |
 | 遗留 | dynamic 的 planner 出 3 swap/周期全被字节门拦(30 skips)——**planner 尚非类型感知**,选型时不知目标槽类型;uniform 可迁移印证门与执行链正确 |
 
-产物:`output/eplb_pd8_eplb_1125/pd.log`(11-25 全天 16 轮现场)、`output/eplb_migrate_bringup_1124/`(11-23/24 现场)、`output/eplb_single_debug_1125/`(11-24 单机 12 轮)。
+产物:`output/eplb_pd8_eplb_1125/{off,uniform_migrated,dynamic_migrated}/`(三组完整 profiling:P+D 双侧各 1.2k/13~14k 文件,17~18G/组;dynamic_migrated 含类型感知 planner 后的 50 层真实迁移 + 迁移前后对话全对)。另:类型感知 planner(`d266eddf2`,swap/fill 候选先过槽位类型对)使 dynamic 在同负载下从"3 swap/周期全被拦"变为真实迁移,验证序列与 gloo 修复轮相同(rc=0 ×2 载、迁移后 32/32+8/8、零异常)。原始日志:`pd.log`(11-25 全天 16 轮现场)、`output/eplb_migrate_bringup_1124/`(11-23/24 现场)、`output/eplb_single_debug_1125/`(11-24 单机 12 轮)。
