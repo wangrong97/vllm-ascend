@@ -1047,3 +1047,58 @@ class TestCpuControlPlaneScatter:
         local = torch.tensor([[[5, 7]]], dtype=torch.int64)  # slots 0,1
         scatter_local_to_global_cpu(gw, local, scatter_index=[3, 6])  # logical 3,6
         assert gw[0, 0].tolist() == [0, 0, 0, 5, 0, 0, 7, 0]
+
+
+class TestTypeAwarePlanner:
+    """11-27: dynamic-mode planner must propose only byte-installable swaps
+    (candidates filtered by the mirror's fixed slot type pairs), instead of
+    burning the K budget on pairs the executor rejects."""
+
+    def _planned_moves(self, quant):
+        controller = MPEplbController(
+            get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"n_stage": 64}}),
+            num_experts=16, ep_size=2, ep_rank=0, quant_types=quant, num_layers=2,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        # Heavy skew: expert 0 (rank0) hot, rank1 cold — forces a swap search.
+        hot = {0: {0: 40}, 1: {0: 40}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        while controller.phase == "migrate":
+            controller.on_step_begin()
+            controller.on_step_end()
+        return controller
+
+    def test_all_proposed_swaps_fit_destination_slots(self):
+        # Asymmetric typing: expert 0 vq2 both projections; rank1's mirror
+        # slots are packed with mixed pairs — planner may only pair experts
+        # whose type pairs equal the destination slots'.
+        # Expert 0 (the hot one) keeps a symmetric pair so the replica-fill
+        # stage stays installable; experts 1/5 carry asymmetric pairs so SWAP
+        # candidates touching them must be filtered by type.
+        quant = {
+            "w13": {e: ("vq2" if e < 8 else "mxfp4") for e in range(16)},
+            "w2": {e: ("mxfp4" if e in (1, 5) else "vq2" if e < 8 else "mxfp4") for e in range(16)},
+        }
+        quant["w2"][0] = "vq2"
+        controller = self._planned_moves(quant)
+        placement = controller.placement
+        moves = [m for _l, ms in controller._plan_units for m in ms]
+        assert moves
+        for move in moves:
+            assert placement[move.dst_rank].expert_fits(move.dst_slot, move.expert_id), (
+                f"planner proposed uninstallable arrival {move.expert_id} -> "
+                f"slot {move.dst_slot}"
+            )
+            if move.evicted_expert is not None:  # swap peer only
+                assert placement[move.src_rank].expert_fits(move.src_slot, move.evicted_expert)
+
+    def test_type_filter_still_finds_compatible_partner(self):
+        # With at least one type-compatible cold candidate the planner must
+        # still emit a move (filter must not over-block).
+        quant = {kind: {e: "vq2" for e in range(16)} for kind in ("w13", "w2")}
+        controller = self._planned_moves(quant)
+        moves = [m for _l, ms in controller._plan_units for m in ms]
+        assert moves, "uniform types must still yield swaps"

@@ -123,6 +123,14 @@ class BankSlotTable:
         """Per-slot residents (None where vacant); length = bank capacity."""
         return [self.resident_of_slot(i) for i in range(len(self.slot_types))]
 
+    def expert_fits(self, slot: int, expert: int) -> bool:
+        """Whether ``expert`` can be installed into bank ``slot`` without
+        repacking: the slot's FIXED (w13, w2) byte-type pair (from the packed
+        baseline) must equal the expert's own per-projection types. Used by
+        the type-aware planner to propose only installable swaps."""
+        own = (self.type_of["w13"].get(expert, "vq2"), self.type_of["w2"].get(expert, "vq2"))
+        return self.slot_types[slot] == own
+
     def vacant(self, slot: int) -> bool:
         """A bank slot is free iff BOTH projections' tables are empty there."""
         return all(

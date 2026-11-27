@@ -225,8 +225,18 @@ class TCSBPlanner:
                 for slot_h, e_out in enumerate(hot_slots):
                     if e_out == -1:
                         continue
+                    # Type-aware candidates: e_out must FIT cold's slot and
+                    # the incoming e_in must FIT hot's slot (fixed packed
+                    # type pairs). Filtering here stops the planner from
+                    # spending its whole K budget on pairs the byte gate
+                    # would reject post-hoc (dynamic bring-up 11-27).
                     for slot_c, e_in in enumerate(cold_slots):
                         if e_in == -1:
+                            continue
+                        if not (
+                            placement[cold].expert_fits(slot_c, e_out)
+                            and placement[hot].expert_fits(slot_h, e_in)
+                        ):
                             continue
                         gain = _swap_gain(costs, hot, cold, e_out, e_in, loads, unit_costs)
                         if gain <= 1e-12 or (e_out, e_in) in banned:
@@ -302,7 +312,9 @@ def _pick_fill_target(placement, expert, qtype, nbytes_of, byte_budget):
         table = placement[rank]
         if table.slot_of(expert) is not None:
             continue  # C6: at most one copy per rank
-        free = table.free_slots(qtype)
+        # Type-aware: only slots whose FIXED (w13, w2) packed pair matches
+        # the expert's own types are installable without repacking.
+        free = [slot for slot in table.free_slots(qtype) if table.expert_fits(slot, expert)]
         if not free:
             continue
         used = table.bytes_used(nbytes_of)
