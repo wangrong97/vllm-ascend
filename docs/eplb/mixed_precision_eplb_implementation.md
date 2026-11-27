@@ -603,4 +603,21 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | 迁移真实执行:cycle applied=22(11-25 15:21,4 rank 一致) | 位图版(O-2)起服后 16:01 干净存活 3 分钟,**负载未驱动即被会话切断** |
 | 位图版起服干净:driver created + remap armed,无 validity/107001 | profiling 采集(dynamic/off/uniform 三组)全部未执行 |
 
+### 12.3 楔死根因确认与修复验证(2026-11-27 下午)
+
+**根因坐实**:上午对照实验(off 全绿 / 两 EPLB 组楔死 / dynamic 楔死时迁移数为零)锁定常开的私有流 device all_reduce;根因 = **DP 非锁步下,各 rank 在共享 HCCL 通信子上与 decode 图内 all2all 的发出顺序错配 → 集合配对互等 → decode 流卡死**(上游是锁步 SPMD 故同形态不挂;v2 时代 all_gather error 4 为同类前科)。
+
+**修复(458bbc89b)**:窗口聚合改走 **gloo 控制面**(基线 `collect_global_load_stats` 纪律)——私有流仅做本地窗口 D2H,CPU pinned 上散射 + cpu_group all_reduce,HCCL 只留给确定性同序的迁移 P2P。
+
+**验证结果(17:0x,全部通过)**:
+
+| 项 | 结果 |
+| --- | --- |
+| 楔死负载复现 | dynamic 同负载 rc=0 ×2 轮 + uniform rc=0 ×2 轮,全程零 hang(上午 4 分钟内必挂) |
+| 对话正确性 | dynamic 32/32;**uniform 迁移真实执行(cycle=3 逐层 50 units applied)后 32/32,再压一轮负载后 16/16**——迁移前后全对 |
+| 服务存活 | 五轮负载 + 三轮验证 + profiling 采集全程 alive |
+| 异常计数 | flush 失败 0 / underrun 0 / validity 0 |
+| profiling | uniform 健康态采集:P=1282 + **D=14580**(18G,双侧齐全) |
+| 遗留 | dynamic 的 planner 出 3 swap/周期全被字节门拦(30 skips)——**planner 尚非类型感知**,选型时不知目标槽类型;uniform 可迁移印证门与执行链正确 |
+
 产物:`output/eplb_pd8_eplb_1125/pd.log`(11-25 全天 16 轮现场)、`output/eplb_migrate_bringup_1124/`(11-23/24 现场)、`output/eplb_single_debug_1125/`(11-24 单机 12 轮)。
