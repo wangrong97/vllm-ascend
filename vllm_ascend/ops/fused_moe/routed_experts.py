@@ -399,6 +399,36 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
+def _extend_moe_config_with_mp_eplb_spares(args, kwargs) -> None:
+    """Grow moe_config.num_local_experts by the MP-EPLB spare budget (path B).
+
+    The GS32 bank build appends typed spare tail slots when the MP-EPLB
+    driver env is armed with R>0; the dispatch/group_list sizing and the MoE
+    comm buffers read moe_config.num_local_experts, so the SAME env source
+    must extend it here — BEFORE the parent builds weights/dispatcher.
+    Idempotent: the target is derived from constants (global logical count,
+    ep_size, env R), so repeated layer constructions converge to one value.
+    Only applies to plain linear EP layouts (num_local == num_global // ep).
+    """
+    try:
+        from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32 import _mp_eplb_spare_slots
+    except ImportError:
+        return
+    for cfg in (*args, *kwargs.values()):
+        ep_size = getattr(cfg, "ep_size", None)
+        num_local = getattr(cfg, "num_local_experts", None)
+        num_global = getattr(cfg, "num_experts", None)
+        if (
+            isinstance(ep_size, int) and ep_size >= 1
+            and isinstance(num_local, int) and isinstance(num_global, int)
+            and num_global >= 1 and num_global % ep_size == 0
+            and num_local == num_global // ep_size
+        ):
+            spares = sum(_mp_eplb_spare_slots(ep_size))
+            if spares:
+                cfg.num_local_experts = num_local + spares
+
+
 class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
@@ -415,6 +445,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         n_shared_experts: int = 0,
         **kwargs,
     ):
+        _extend_moe_config_with_mp_eplb_spares(args, kwargs)
         object.__setattr__(self, "tid2eid", tid2eid)
         super().__init__(*args, **kwargs)
         if self.quant_config is None:

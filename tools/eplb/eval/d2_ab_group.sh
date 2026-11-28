@@ -54,10 +54,12 @@ clean_local() {
   done
 }
 
-# ---- 组装 eplb 环境(dynamic = 规划+真实搬运, 无额外开关) ----
+# ---- 组装 eplb 环境(dynamic = 规划+真实搬运; EPLB_OPTIONS 外部可配,
+#      默认 swap-only; replica bring-up 用 R_vq2/R_mx4>0 覆盖) ----
+EPLB_OPTIONS=${EPLB_OPTIONS:-'{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'}
 ENVS=(MODEL="$MODEL" DEVICES="$DEVICES" PORT="$PORT" EPLB_MODE="$MODE" PROF_DIR="$GDIR/profiling")
 if [[ "$MODE" != "off" ]]; then
-  ENVS+=(EPLB_OPTIONS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}')
+  ENVS+=("EPLB_OPTIONS=$EPLB_OPTIONS")
 fi
 
 fail() { log "FAILED: $*"; touch "$GDIR/.failed"; exit 1; }
