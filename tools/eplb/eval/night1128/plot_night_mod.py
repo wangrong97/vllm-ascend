@@ -40,32 +40,33 @@ def band(ax, xs, vals, label, color):
     ax.fill_between(xs, lo, hi, alpha=0.15, color=color)
 
 
-def plot_exp(root, exp, points, xlabel, fname):
+def plot_exp(root, exp, points, xlabel, prefix):
+    """TPOT 和吞吐分成两张独立图: {prefix}_tpot.png / {prefix}_thru.png"""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.5))
-    for mode, color in (("off", "#4C72B0"), ("dyn", "#DD8452"), ("rep", "#55A868")):
-        data = collect(root, exp, points, mode)
-        if not data:
-            continue
-        xs = sorted(xnum(p) for p in data)
-        by_x = {xnum(p): v for p, v in data.items()}
-        band(a1, xs, [by_x[x]["tpot"] for x in xs], f"eplb={mode}", color)
-        band(a2, xs, [by_x[x]["thru"] for x in xs], f"eplb={mode}", color)
-    for ax, ylab in ((a1, "TPOT avg (ms)"), (a2, "输出吞吐 (tok/s)")):
+    for metric, ylab, fname in (
+        ("tpot", "TPOT avg (ms)", f"{prefix}_tpot.png"),
+        ("thru", "输出吞吐 (tok/s)", f"{prefix}_thru.png"),
+    ):
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        for mode, color in (("off", "#4C72B0"), ("dyn", "#DD8452"), ("rep", "#55A868")):
+            data = collect(root, exp, points, mode)
+            if not data:
+                continue
+            xs = sorted(xnum(p) for p in data)
+            by_x = {xnum(p): v for p, v in data.items()}
+            band(ax, xs, [by_x[x][metric] for x in xs], f"eplb={mode}", color)
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylab)
         ax.grid(alpha=0.3)
         ax.legend()
-    a1.set_title(f"{exp}: TPOT")
-    a2.set_title(f"{exp}: throughput")
-    fig.suptitle("night_mod_1128  (输入自然长度/输出自然EOS(上限512, 全量1319题), GSM8K×300, PD8, 2 reps 均值±range)")
-    fig.tight_layout()
-    fig.savefig(os.path.join(root, fname), dpi=140)
-    print(f"saved {fname}")
+        ax.set_title(f"{exp} {ylab}  (输入自然/输出自然EOS≤512, 全量1319题, PD8, 2 reps 均值±range)")
+        fig.tight_layout()
+        fig.savefig(os.path.join(root, fname), dpi=140)
+        print(f"saved {fname}")
 
 
 def main():
@@ -79,9 +80,9 @@ def main():
         {os.path.basename(d).rsplit("_", 1)[0] for d in glob.glob(os.path.join(args.out, "exp2", "*_off"))}
     )
     if b_points:
-        plot_exp(args.out, "exp1", b_points, "vllm 服务侧并发 (batch)", "exp1_batch_curves.png")
+        plot_exp(args.out, "exp1", b_points, "vllm 服务侧并发 (batch)", "exp1_batch")
     if h_points:
-        plot_exp(args.out, "exp2", h_points, "规划周期 heat_steps (batch=32)", "exp2_heat_curves.png")
+        plot_exp(args.out, "exp2", h_points, "规划周期 heat_steps (batch=32)", "exp2_heat")
 
     lines = ["# night_mod_1128 结果汇总", ""]
     for exp, points in (("exp1", b_points), ("exp2", h_points)):

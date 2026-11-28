@@ -103,8 +103,8 @@ rank 失衡比例同时记录（仅参考）。**off 与 dyn 全程同数据集*
 
 | 产物 | 内容 |
 | --- | --- |
-| `exp1_batch_curves.png` | TPOT / 吞吐 vs batch（off vs dyn，2-rep 均值 ± 波动带） |
-| `exp2_heat_curves.png` | TPOT / 吞吐 vs heat_steps（batch=32） |
+| `exp1_batch_tpot.png` / `exp1_batch_thru.png` | TPOT、吞吐 vs batch 各一张（off/dyn/rep，2-rep 均值 ± 波动带） |
+| `exp2_heat_tpot.png` / `exp2_heat_thru.png` | TPOT、吞吐 vs heat_steps 各一张（batch=32） |
 | `SUMMARY.md` | 全部 26 组 TPOT/吞吐/搬运确认表 + 阶段R 结果 + 数据集决策记录 |
 | `supervisor.log` | 全程时间线（每组的 READY/rep/migration 判定） |
 | `replica/attemptN/` | 阶段R 现场（pd.log、verify_pre/post、drive 指标、mp_eplb_cycles） |
