@@ -65,3 +65,23 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 - kv-transfer 已在 `vq2a8_config.py` 放行（PD 分离合法）；PD 仅支持 Hybrid 连接器 + block32。
 - B>1 图模式仅此分支支持；旧分支（eplb_export_mix_precision）full_graph 锁 B1。
 - 权重被 perm 校验拒绝时，需按 `docs/vq2a8/repack_non_routed.md` 转换。
+
+## run_d2_w2a8_graph.sh — 双卡独立 serve（DP2×EP2 + decode 图）
+
+单实例形态（无 PD/mooncake/proxy）：2 张卡同时承担 eager 分块 prefill 与
+FULL_DECODE_ONLY decode 图，混精 eplb driver 接线点（v2 model runner）与 PD 的
+D 侧完全一致。用于空闲双卡（默认 4,5）上的 off vs 混精EPLB A/B profiling
+（验证层次 1/2 优化，见 `eval/run_d2_ab_profiling.sh`），通常配减层模型使用
+（`convert/make_reduced_model.py` 产物，默认 `...identity-v3-export-20261103-L12`）。
+
+```bash
+# 独立跑一组（编排脚本通常代劳）:
+MODEL=...-L12 DEVICES=4,5 PORT=9003 EPLB_MODE=dynamic EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1 \
+  PROF_DIR=/abs/out/profiling \
+  bash tools/eplb/serve/run_d2_w2a8_graph.sh
+```
+
+与 PD 脚本的差异：无 `--kv-transfer-config`/proxy；资源旋钮按减层模型收缩
+（`MAX_LEN=8192`、`KV_BYTES=8GiB`）。混精 eplb driver 只有优化后实现
+（ring 累计 + 融合记账算子，2026-11-28 起开关删除、旧 per_step 路径移除）。
+压测端点用 ais_bench `--host-port 9003` 覆盖（无需改 benchmark 配置）。

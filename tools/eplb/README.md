@@ -42,6 +42,7 @@ tools/eplb/
 | `make_p_vq2a8.py` | 构造 P''：合法 vq2a8 checkpoint（root/attn 硬链 D 原分片逐比特相同，MoE=W4A4 数值转 MXFP4 expert 布局） | `python make_p_vq2a8.py <输出目录>`（源写死：D=W2A8 + W=W4A4C8，改脚本内 D/W 变量） |
 | `make_attnD_vq2a8.py` | 构造 attnD 版：attn/root 硬链 D（W8A8/ds_fp8_block128 逐比特同），MoE 保留**任意 msmodelslim 量化权重**(W4A4C8 系)的数值（w1+w3→w13 合并、scale 位模式直拷）。make_p_vq2a8 的参数化泛化版 | `python make_attnD_vq2a8.py --src <msmodelslim量化目录> --out <输出目录> [--limit N]`。D 写死为 W2A8 repack。要求：src 有 `quant_model_weights.safetensors.index.json` 且 expert 键为 `layers.N.ffn.experts.E.{w1,w2,w3}.{weight,weight_scale}`（U8 存储）。输出须与 D 同文件系统（rest/ 硬链）；`--limit N` 只转前 N 层做快速验证，全量必须不带 limit 重跑。例：`python make_attnD_vq2a8.py --src .../w2a8-bf16-4over6-w4a4c8 --out .../4over6-w4a4c8-attnD`（43 层全量约 20 分钟，产物 146G/35 moe 分片） |
 | `fix_p2_scale_dtype.py` | P'' 修复：expert `.scale` 键 safetensors dtype 从 U8 改标 F8_E8M0（数据字节不变） | `python fix_p2_scale_dtype.py`（目录写死） |
+| `make_reduced_model.py` | 减层模型：过滤 index + 改 config(num_hidden_layers/compress_ratios) + 软链分片（零拷贝）。双卡 A/B profiling 专用，输出为乱码不可评正确性 | `python make_reduced_model.py --src <模型目录> --dst <输出目录> [--layers 12] [--force]` |
 | `../convert_vq2a8_to_bf16.py`（tools/ 下） | W2A8→bf16 反量化（VQ2 四字段 + MXFP4 解码，输出对齐 FP8 命名） | `python tools/convert_vq2a8_to_bf16.py --source <W2A8目录> --output <bf16目录> [--fp8-config <FP8目录>] [--limit N] [--device cpu]` |
 
 ## 4. eval — 评测编排
@@ -49,6 +50,8 @@ tools/eplb/
 | 文件 | 职责 | 用法 |
 |---|---|---|
 | `run_baseline_vs_w2a8.sh` | baseline(FP8) vs W2A8 精度对比编排（两实验串行：serve→smoke→评测→清理；官方 vq2a8_accuracy 形态） | `bash run_baseline_vs_w2a8.sh [--smoke-only] [--skip-b1|--skip-b2]`；默认输出 `output/baseline_vs_w2a8_<ts>/` |
+| `run_d2_ab_profiling.sh` | 双卡减层编排：预检(卡空闲/端口)→建减层模型→off/dyn_opt 两组串行→汇总 SUMMARY.md。测量混精EPLB(优化后唯一实现)完整开销 | `bash run_d2_ab_profiling.sh [--groups "off dyn_opt"]`；外部可配 `OUT/LAYERS/DEVICES/PORT/NUM_PROMPTS`，断点续跑(.done 跳过) |
+| `d2_ab_group.sh` | 单组采集：起服(2卡)→冒烟(崩溃门禁)→warmup→profiling 压测(wedge 守卫)→归档(mp-eplb日志+metrics)→清场+HBM回落守门 | 通常由编排脚本调用：`d2_ab_group.sh <tag> <mode> [plan]` |
 | `serve_b1_b2.sh` | 单独拉起 B1/B2 评测形态的 vllm serve（参数与编排脚本逐字一致；支持指定卡，B1 自动 DP=卡数 / B2 自动 EP=卡数） | `bash serve_b1_b2.sh {b1\|b2} [--port N] [--log-dir DIR] [--devices 0,1,2,3]`。B1=FP8·DP·FULL_DECODE_ONLY(:8004)；B2=W2A8·tp-ep·gs32 full_graph(:8003)。前台运行 + tee 日志到 `output/serve_standalone/` |
 
 ## 通用约定
