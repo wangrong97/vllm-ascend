@@ -116,6 +116,7 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
 }
 
 SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+REP_OPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
 
 # ---- 步骤0: 试跑一组混精 eplb 专家交换, 看真实负载 ----
 #   rank 失衡 ≥1.05 → 有真实失衡(默认 tau_slow=5% 会触发搬运), 用 GSM8K 原集
@@ -189,7 +190,7 @@ phase_replica() {
   [[ -f "$OUT/.replica_success" ]] && { log "阶段R已通过"; return 0; }
   local ROPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
   local attempt=0
-  while true; do
+  while (( attempt < 10 )); do
     attempt=$((attempt + 1))
     local rdir="$OUT/replica/attempt$attempt"
     mkdir -p "$rdir"
@@ -230,9 +231,10 @@ phase_replica() {
       touch "$OUT/.replica_success"; log "阶段R ✓ 尝试$attempt 全部门禁通过(fill+分流+对话正确)"
       return 0
     fi
-    log "尝试$attempt 未全过, 归档续试(不限次数, 直到功能正常)"
+    log "尝试$attempt 未全过, 归档续试"
     sleep 30
   done
+  log "阶段R 10试未全过(现场在 $OUT/replica/), 转入既定实验(rep 组跳过)"
 }
 
 phase_replica
@@ -244,6 +246,7 @@ step0_trial
 for b in $BATCHES; do
   run_group exp1 "b$b" off "$b" ""
   run_group exp1 "b$b" dyn "$b" "$SWAP_OPTS"
+  [ -f "$OUT/.replica_success" ] && run_group exp1 "b$b" rep "$b" "$REP_OPTS"
 done
 
 # ---- 实验2: 规划周期扫描(batch 固定) ----
@@ -251,6 +254,7 @@ for h in $HEATS; do
   HOPTS=$(echo "$SWAP_OPTS" | sed "s/}/,\"heat_steps\":$h}/")
   run_group exp2 "h$h" off "$EXP2_BATCH" ""
   run_group exp2 "h$h" dyn "$EXP2_BATCH" "$HOPTS"
+  [ -f "$OUT/.replica_success" ] && run_group exp2 "h$h" rep "$EXP2_BATCH" "$REP_OPTS"
 done
 
 # ---- 补救轮: 瞬态失败的组再给一次机会(.done 跳过, .failed 重试) ----
@@ -261,11 +265,13 @@ for round in 1 2; do
   for b in $BATCHES; do
     run_group exp1 "b$b" off "$b" ""
     run_group exp1 "b$b" dyn "$b" "$SWAP_OPTS"
+    [ -f "$OUT/.replica_success" ] && run_group exp1 "b$b" rep "$b" "$REP_OPTS"
   done
   for h in $HEATS; do
     HOPTS=$(echo "$SWAP_OPTS" | sed "s/}/,\"heat_steps\":$h}/")
     run_group exp2 "h$h" off "$EXP2_BATCH" ""
     run_group exp2 "h$h" dyn "$EXP2_BATCH" "$HOPTS"
+    [ -f "$OUT/.replica_success" ] && run_group exp2 "h$h" rep "$EXP2_BATCH" "$REP_OPTS"
   done
 done
 

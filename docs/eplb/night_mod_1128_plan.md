@@ -10,7 +10,7 @@
 
 | 序 | 阶段 | 时长（最坏） | 产出 |
 | --- | --- | --- | --- |
-| R | **冗余专家搬运 bring-up（最优先，不限次数直到功能正常）** | 每试 ~17min，循环至通过 | `.replica_success` + 四门禁证据 |
+| R | **冗余专家搬运 bring-up（最优先，上限 10 试）** | 每试 ~17min | `.replica_success` + 四门禁证据 |
 | 0 | GSM8K 试跑 + 数据集决策 | 10~25min | `.dataset_decided` + 失衡实测 |
 | 1 | 并发扫描实验 | ~3.4h | 6 点 × 2 组 × 2 rep |
 | 2 | 规划周期扫描实验 | ~2.5h | 7 点 × 2 组 × 2 rep |
@@ -35,7 +35,7 @@
 | ③ token 分流真实激活 | `[mp-eplb] replica rotation active` ≥1 条（`_rebuild_routing_remap` 发现多槽专家 → log2phy 轮转表生效的直接证据） |
 | ④ 迁移活跃期对话正确 | 压测后再次 `verify_conv` 8/8（副本在服务） |
 
-全过 → `.replica_success`（断点续跑跳过）；不限次数循环重试直到四门禁全过（每试现场归档 attemptN，间隔 30s）；功能正常前不进入后续实验。
+全过 → `.replica_success`（断点续跑跳过）；上限 10 试循环；全过 → `.replica_success` 且实验1/2 各增 **rep 组**（R=16/8 冗余搬运，同一扫描点三组对照）；10 试未过 → 转入既定实验（rep 组跳过）。
 
 **背景**：此前 8 次尝试逐墙推进（bank 类型化哨兵 → moe_config 容量 → placement 放行 → 内核 expert_num → 容量分块物理 id → 占位元数据唯一性），第 7 墙（43/43 层 validity 失败，spare 占位 id 重复破坏路由元数据严格递增）已修（`2bff14333`），本阶段即其真机验证。
 

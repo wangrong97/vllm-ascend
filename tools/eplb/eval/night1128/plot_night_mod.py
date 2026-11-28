@@ -47,7 +47,7 @@ def plot_exp(root, exp, points, xlabel, fname):
     import matplotlib.pyplot as plt
 
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.5))
-    for mode, color in (("off", "#4C72B0"), ("dyn", "#DD8452")):
+    for mode, color in (("off", "#4C72B0"), ("dyn", "#DD8452"), ("rep", "#55A868")):
         data = collect(root, exp, points, mode)
         if not data:
             continue
@@ -89,7 +89,7 @@ def main():
             continue
         lines += [f"## {exp}", "", "| 点 | 组 | TPOT rep1/rep2 | 吞吐 rep1/rep2 | 搬运确认 |", "|---|---|---|---|---|"]
         for p in points:
-            for mode in ("off", "dyn"):
+            for mode in ("off", "dyn", "rep"):
                 d = os.path.join(args.out, exp, f"{p}_{mode}")
                 t = th = "-/-"
                 for rep in (1, 2):
