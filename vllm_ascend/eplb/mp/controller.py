@@ -274,6 +274,15 @@ class MPEplbController:
             qtype = self._quant_of(expert) or "vq2"
             unit_costs[expert] = amortized_unit_cost(qtype, total, launches, self.cost_table)
 
+        # Level-1 accumulate mode compensation: when the window is an
+        # ACCUMULATED snapshot (one record_step call per window instead of
+        # per-step), launches[e] is artificially 1. Use heat_steps as the
+        # lower bound so amortized_unit_cost gets a sane denominator.
+        heat = self._heat_steps()
+        for expert in self._window_launches:
+            if self._window_launches[expert] == 1 and self._window_rows.get(expert):
+                self._window_launches[expert] = heat
+
         working = {r: copy.deepcopy(t) for r, t in self.placement.items()}
         excluded: set[int] = set()  # hash layers are filtered by the caller (C5)
         if self.cycle_count % self.options.replica_replan_every == 0:
@@ -376,6 +385,15 @@ class MPEplbController:
         import copy
 
         loads, unit_costs = self._snapshot_inputs()
+        # Level-1 accumulate mode compensation: when the window is an
+        # ACCUMULATED snapshot (one record_step call per window instead of
+        # per-step), launches[e] is artificially 1. Use heat_steps as the
+        # lower bound so amortized_unit_cost gets a sane denominator.
+        heat = self._heat_steps()
+        for expert in self._window_launches:
+            if self._window_launches[expert] == 1 and self._window_rows.get(expert):
+                self._window_launches[expert] = heat
+
         working = {r: copy.deepcopy(t) for r, t in self.placement.items()}
         moves_a, self.replica_alloc, self.revoke_history = self.replica_allocator.allocate(
             working, loads, self._nbytes, self.byte_budget, set(),

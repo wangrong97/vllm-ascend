@@ -265,17 +265,22 @@ class _RingFlushState:
         self.shipped_id = 0
 
     def step(self):
-        """Advance one step; return the filled window at a boundary (else None)."""
-        self.window = self.windows[self.active]
-        self.row = self.index
+        """Advance one step; return the filled window at a boundary (else None).
+
+        Level-1 accumulate mode: non-boundary steps are no-ops (counters
+        accumulate via in-graph add_); only the window-boundary step does
+        snapshot+zero. The returned tensor is the ACTIVE window buffer to
+        write the accumulated snapshot into.
+        """
         self.index += 1
         if self.index >= self.num_steps:
             self.index = 0
-            filled = self.window
+            self.window = self.windows[self.active]
+            self.row = 0  # accumulate mode: write into row 0 of the window
             shipped_id = self.active
             self.active = 1 - self.active
             self.shipped_id = shipped_id
-            return filled
+            return self.window
         return None
 
 
@@ -406,13 +411,22 @@ class MpEplbDriver:
     def _flush_ring(self) -> None:
         ring = self._ring
         boundary = ring.step()
-        # Two stream-ordered async ops on the CURRENT (decode) stream — the
-        # next graph replay accumulates into zeroed rows (DeepInfer step()).
-        ring.window[ring.row].copy_(ring.counters)
-        ring.counters.zero_()
         if boundary is not None:
-            # Boundary: hand the just-completed window to the worker if its
-            # previous D2H finished; otherwise drop this window (logged) —
+            # Window boundary: accumulate-only ring (Level-1 optimization).
+            # Counters have been accumulating for the full heat window (43
+            # steps) via in-graph add_. Now: snapshot the ACCUMULATED
+            # value + zero for next cycle. This replaces the per-step
+            # (window[i].copy_ + counters.zero_) pair with ONE copy+zero
+            # per 43 steps, eliminating 42/43 of the step-tail ring ops
+            # and their pipeline disruption.
+            #
+            # Note: per-step granularity is lost. The controller's
+            # `launches[e]` (steps with rows>0) is approximated as
+            # heat_steps (43). `loads[e]` (total rows) is unaffected.
+            ring.window[ring.row].copy_(ring.counters)
+            ring.counters.zero_()
+            # Hand the accumulated window to the worker if its
+            # previous D2H finished; otherwise drop (logged) —
             # accounting degradation only, never a serving-path block.
             if self._worker.window_free(ring.shipped_id):
                 event = self._ensure_event()
@@ -423,12 +437,14 @@ class MpEplbDriver:
                     "[mp-eplb] ring window %d still in flight at boundary; "
                     "dropping one heat window of accounting", ring.shipped_id,
                 )
+        # Non-boundary steps: counters just keep accumulating (in-graph add_).
+        # No per-step copy/zero submitted to the decode stream.
 
     def close(self) -> None:
         self._worker.close()
 
 
-def _patch_load_accounting(weights, counter_view=None) -> None:
+def _patch_load_accounting(weights, counter_view=None, use_fused_op=False) -> None:
     """Inject slot-level load accounting into one GS32ExpertWeights instance.
 
     The wrapped apply keeps the original compute untouched and adds the raw
@@ -438,11 +454,15 @@ def _patch_load_accounting(weights, counter_view=None) -> None:
 
     ``counter_view``: optionally host this layer's counter as a row view of a
     shared ``[num_layers, local_experts]`` device tensor owned by the driver —
-    the DeepInfer-style resident counter. With one shared tensor the per-step
-    flush becomes a single ring write plus a single zero (2 device ops total)
-    instead of one stack per layer, and the D2H sync happens only at heat
-    window boundaries. Without a view each layer allocates its own counter
-    (legacy/test form).
+    the DeepInfer-style resident counter.
+
+    ``use_fused_op``: replace the 3-4 python dispatch ops (type cast +
+    clamp + prefix-sum diff + add_) with ONE fused Triton kernel
+    (``ascend_eplb_record_expert_tokens`` from the baseline). This eliminates
+    129-172 in-graph insertion points across 43 layers per decode step,
+    reducing pipeline disruption — the dominant source of TPOT overhead (92.7%
+    per profiling analysis 2026-11-28). Requires a persistent device tensor
+    ``record_enabled`` to gate recording from within the graph.
     """
     device = weights.device
     if counter_view is not None:
@@ -450,6 +470,27 @@ def _patch_load_accounting(weights, counter_view=None) -> None:
     else:
         weights.moe_load = torch.zeros(weights.num_experts, dtype=torch.int64, device=device)
     original_apply = weights.apply
+
+    if use_fused_op:
+        # Single fused kernel replaces the 3-4 python ops below — reduces
+        # in-graph insertion points from 129-172/step to 43/step (one per
+        # layer). Graph-capture safe via mutates_args declaration.
+        record_enabled = torch.ones((), dtype=torch.bool, device=device)
+        weights.moe_record_enabled = record_enabled  # persistent device gate
+
+        def fused_counted_apply(hidden_states, group_list, group_list_type, swiglu_limit):
+            result = original_apply(hidden_states, group_list, group_list_type, swiglu_limit)
+            torch.ops.vllm.ascend_eplb_record_expert_tokens(
+                group_list,
+                weights.moe_load,
+                record_enabled,
+                group_list_type,
+                0,  # local_expert_start=0: moe_load is a full-width view
+            )
+            return result
+
+        weights.apply = fused_counted_apply
+        return
 
     def counted_apply(hidden_states, group_list, group_list_type, swiglu_limit):
         result = original_apply(hidden_states, group_list, group_list_type, swiglu_limit)
@@ -631,15 +672,23 @@ def create_mp_eplb_driver(model_runner):
         device = first.device
         heat_steps = max(1, min(64, len(layers)))
         counters = torch.zeros(len(layers), local_n, dtype=torch.int64, device=device)
+        # Accumulate mode (Level-1): window is [1, layers, local_n] — one
+        # ACCUMULATED snapshot per boundary (not per-step ring rows).
         window_pair = tuple(
-            torch.zeros(heat_steps, len(layers), local_n, dtype=torch.int64, device=device)
-            for _ in range(2)
+            torch.zeros(1, len(layers), local_n, dtype=torch.int64, device=device)
+            for _ in (0, 1)
         )
 
     # Inject load accounting into every expert layer (op2 GS32 has no switch).
+    # use_fused_op: replace 3-4 python ops with ONE fused Triton kernel
+    # (ascend_eplb_record_expert_tokens) to reduce in-graph pipeline
+    # disruption (129-172 → 43 insertion points per decode step).
+    # Toggle via MP_EPLB_FUSED_ACCOUNTING (default on for real migration).
+    use_fused = plan_only is False and os.environ.get(
+        "MP_EPLB_FUSED_ACCOUNTING", "1").strip().lower() not in ("0","false","no","off")
     for row, weights in enumerate(layers.values()):
         view = counters[row] if counters is not None else None
-        _patch_load_accounting(weights, view)
+        _patch_load_accounting(weights, view, use_fused_op=use_fused)
 
     runtime = MPRuntime(
         options,

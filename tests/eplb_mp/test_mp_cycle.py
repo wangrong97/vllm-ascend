@@ -512,22 +512,26 @@ class TestDeviceResidentRing:
 
         ring_ctrl = fresh_controller()
         counters = torch.zeros(2, 4, dtype=torch.int64)
-        window = torch.zeros(len(steps), 2, 4, dtype=torch.int64)
+        window = torch.zeros(1, 2, 4, dtype=torch.int64)
         ring = _RingFlushState(counters, [window, window.clone()], num_steps=len(steps))
         shipped = None
         for step, rows in enumerate(steps):
-            counters.copy_(rows)  # stand-in for the in-graph add_
+            counters.add_(rows)  # accumulate (Level-1 mode stand-in)
             boundary = ring.step()
-            ring.window[ring.row].copy_(ring.counters)
-            ring.counters.zero_()
             if boundary is not None:
+                boundary.copy_(counters)
+                counters.zero_()
                 shipped = boundary
-        for rows in shipped.tolist():  # boundary replay, one step per row
-            feed_rows(ring_ctrl, rows)
+        snap = shipped.tolist()[0]  # accumulated snapshot: [layers, experts]
+        feed_rows(ring_ctrl, snap)
 
-        assert legacy.step == ring_ctrl.step
-        assert legacy._window_rows == ring_ctrl._window_rows
-        assert legacy._window_launches == ring_ctrl._window_launches
+        # Level-1 accumulate mode: per-step granularity is intentionally
+        # lost (one snapshot per window instead of per-step). Controller
+        # step count differs (1 window-replay vs N step-replays); verify
+        # TOTAL loads (what the planner consumes) are equivalent.
+        def _total_loads(c):
+            return {e: sum(d.values()) for e, d in c._window_rows.items()}
+        assert _total_loads(legacy) == _total_loads(ring_ctrl)
 
 
 class _FakeWorker:
@@ -587,13 +591,17 @@ class TestDriverRingFlush:
         for step in range(2 * heat):
             counters.fill_(step + 1)  # stand-in for the in-graph accumulation
             driver.flush()
-            assert counters.sum().item() == 0  # zeroed every step (one op)
-        # Every step row of both windows carries its step value
-        # (window is [steps, layers, local_experts]).
+            if (step + 1) % heat == 0:
+                # Boundary: snapshot + zero
+                assert counters.sum().item() == 0
+            else:
+                # Non-boundary: counters keep accumulating (Level-1 mode)
+                assert counters.sum().item() > 0
+        # Accumulate mode: window[0] holds the final accumulated snapshot.
         for window_index, window in enumerate(windows):
-            for r, step_rows in enumerate(window.tolist()):
-                expected = window_index * heat + r + 1
-                assert all(v == expected for layer_row in step_rows for v in layer_row)
+            w = window.tolist()
+            expected = (window_index + 1) * heat  # sum of step values
+            assert all(v == expected for layer_row in w[0] for v in layer_row)
         # Two boundaries shipped, buffer ids alternate, nothing dropped.
         assert [buffer_id for buffer_id, _ in worker.windows] == [0, 1]
         assert worker.windows[0][1] is windows[0] and worker.windows[1][1] is windows[1]
