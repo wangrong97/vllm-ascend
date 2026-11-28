@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 单实例混精 EPLB 调试形态: 仅后四卡(4-7), DP4×EP4, 无 PD/无 kv-transfer/无 profiling。
-# 用途: EPLB_MIGRATE bring-up 流程调试(真实搬运, swap-only 建议), 快速起停迭代。
+# 用途: 混精 EPLB 流程调试(dynamic = 规划+真实搬运, swap-only 建议), 快速起停迭代。
 # 用法: bash run_single_w2a8_eplb_debug.sh [port]
-#   EPLB_MODE/EPLB_OPTIONS/EPLB_MIGRATE/EPLB_MIGRATE_UNSAFE 同 PD 脚本语义
-#   (EPLB_MIGRATE=1 时默认 swap-only options 见下方默认值)
+#   EPLB_MODE/EPLB_OPTIONS/MP_EPLB_P2_SYNC 同 PD 脚本语义
+#   (默认 swap-only options 见下方默认值; plan-only 已删除, 2026-11-28)
 set -uo pipefail
 
 REPO=/mnt/share/w00608002/work/eplb/vllm-ascend
@@ -13,7 +13,6 @@ PORT=${1:-9002}
 EPLB_MODE=${EPLB_MODE:-dynamic}
 # bring-up 默认 swap-only: op2 bank 无 spare 尾槽(§11 #3), R=0 避免 FILL 越界
 EPLB_OPTIONS=${EPLB_OPTIONS:-'{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'}
-EPLB_MIGRATE=${EPLB_MIGRATE:-1}
 
 [[ -f "$BUILD/libvq2a8_gs32_stage.so" && -f "$BUILD/mixed_w2w4_moe_ffn.o" ]] || { echo "缺 ABI v4 产物: $BUILD" >&2; exit 1; }
 [[ -f "$MODEL/model.safetensors.index.json" ]] || { echo "缺权重: $MODEL" >&2; exit 1; }
@@ -33,14 +32,10 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 EPLB_ENV=()
 if [[ "$EPLB_MODE" != "off" ]]; then
   EPLB_ENV+=(MP_EPLB_MODE="$EPLB_MODE" MP_EPLB_OPTIONS_JSON="$EPLB_OPTIONS")
-fi
-if [[ "$EPLB_MIGRATE" == "1" ]]; then
-  EPLB_ENV+=("MP_EPLB_PLAN_ONLY=0")
-  [[ -n "${EPLB_MIGRATE_UNSAFE:-}" ]] && EPLB_ENV+=("MP_EPLB_MIGRATE_UNSAFE=$EPLB_MIGRATE_UNSAFE")
   [[ -n "${MP_EPLB_P2_SYNC:-}" ]] && EPLB_ENV+=("MP_EPLB_P2_SYNC=$MP_EPLB_P2_SYNC")
 fi
 
-echo "[single-eplb] devices=4-7 :$PORT eplb=$EPLB_MODE migrate=$EPLB_MIGRATE opts=$EPLB_OPTIONS"
+echo "[single-eplb] devices=4-7 :$PORT eplb=$EPLB_MODE opts=$EPLB_OPTIONS"
 ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 HCCL_NPU_SOCKET_PORT_RANGE=22500-25000 \
   env "${EPLB_ENV[@]}" \
   python -u -m vllm.entrypoints.cli.main serve "$MODEL" \

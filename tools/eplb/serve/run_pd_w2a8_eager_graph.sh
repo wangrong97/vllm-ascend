@@ -5,10 +5,9 @@
 #   D: full_graph 默认(decode 图桶 [1..64] 自动 + eager 分块 prefill) — 并发打满 B64
 # 权重两侧同 W2A8; MooncakeHybrid PD + 双超时 + block32; proxy 8000 可选
 # 用法: bash run_pd_w2a8_eager_graph.sh [--with-proxy]
-#   EPLB_MODE=off|static|dynamic|...  D 侧混精 eplb 注入(默认 off)
-#   EPLB_MIGRATE=1  D 侧真实权重搬运(MP_EPLB_PLAN_ONLY=0)。⚠ bring-up 专用:
-#                    路由链未接线(#5/#3)前输出会错,须同时设 EPLB_MIGRATE_UNSAFE=1
-#                    才会生效;默认关(plan_only,只规划不搬)。
+#   EPLB_MODE=off|static|dynamic|...  D 侧混精 eplb 注入(默认 off)。
+#                    dynamic = 规划+真实搬运(plan-only 形态已删除, 2026-11-28);
+#                    ⚠ bring-up: 路由链未接线(#5/#3)前输出会错, 用测试流量。
 #   QUANT=auto|fp8|vq2a8  量化方式(auto=按 MODEL_P 的 config.json 识别;
 #                          fp8 时不注入 --quantization/vq2a8 配置, 供 FP8 基线)
 #   KV_BYTES/MAX_LEN/MEM_UTIL  资源旋钮(默认与历史行为一致; FP8 权重大可下调防 OOM)
@@ -32,7 +31,10 @@ MODEL_P=${MODEL_P:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731-vq2a8-mixe
 MODEL_D=${MODEL_D:-$MODEL_P}
 BUILD="$REPO/build/vq2a8-gs32-runtime-ffn"     # ABI v4 产物(见下方检查)
 EPLB_MODE=${EPLB_MODE:-off}
-EPLB_OPTIONS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+# 外部可配; 默认含冗余副本(R_vq2/R_mx4)。⚠ 真实搬运 bring-up:op2 bank 无
+# spare 尾槽容量(§11 #3),FILL 进 spare 会越界——建议 dynamic 模式用
+# R_vq2=0,R_mx4=0(仅 SWAP,槽内交换)直至 spare 方案落地。
+EPLB_OPTIONS=${EPLB_OPTIONS:-'{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'}
 
 # ---- 量化方式: auto=按 MODEL_P config.json 识别(fp8|vq2a8) ----
 QUANT=${QUANT:-auto}
@@ -118,13 +120,9 @@ QUANT_ARGS=()                                   # fp8: 不传 --quantization(con
 # op2 契约(vq2a8_gs32_contract.validate_gs32_options): additional_config.vq2a8 必须为空,
 # gs32_library/binary 由打包算子自带, 执行模式由 enforce_eager+cudagraph_mode 推导;
 # eplb 开关经环境变量传给 D 侧 worker(driver 读 MP_EPLB_MODE/MP_EPLB_OPTIONS_JSON)
+# dynamic 即规划+真实搬运(plan-only 已删除, 无额外开关)
 D_EPLB_ENV=()
 [[ "$EPLB_MODE" != "off" ]] && D_EPLB_ENV=(MP_EPLB_MODE="$EPLB_MODE" MP_EPLB_OPTIONS_JSON="$EPLB_OPTIONS")
-# EPLB_MIGRATE=1 → 真实搬运(plan_only=0); 透传 EPLB_MIGRATE_UNSAFE(break-in 逃生阀)
-if [[ "${EPLB_MIGRATE:-0}" == "1" ]]; then
-  D_EPLB_ENV+=("MP_EPLB_PLAN_ONLY=0")
-  [[ -n "${EPLB_MIGRATE_UNSAFE:-}" ]] && D_EPLB_ENV+=("MP_EPLB_MIGRATE_UNSAFE=$EPLB_MIGRATE_UNSAFE")
-fi
 
 # profiling 插槽(可选, 外部可配): PROF_DIR_P/PROF_DIR_D 设了才注入 --profiler-config
 # (vllm 0.30 ProfilerConfig: profiler/torch_profiler_dir/torch_profiler_with_stack;

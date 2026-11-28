@@ -76,7 +76,7 @@ D 侧完全一致。用于空闲双卡（默认 4,5）上的 off vs 混精EPLB A
 
 ```bash
 # 独立跑一组（编排脚本通常代劳）:
-MODEL=...-L12 DEVICES=4,5 PORT=9003 EPLB_MODE=dynamic EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1 \
+MODEL=...-L12 DEVICES=4,5 PORT=9003 EPLB_MODE=dynamic \
   PROF_DIR=/abs/out/profiling \
   bash tools/eplb/serve/run_d2_w2a8_graph.sh
 ```
