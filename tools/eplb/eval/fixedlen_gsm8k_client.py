@@ -44,10 +44,11 @@ def parse_args():
     return ap.parse_args()
 
 
-def build_prompts(args) -> list[list[int]]:
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+def build_prompts(args):
+    """--input-tokens > 0: fixed-length token-id prompts (padded/truncated).
+    --input-tokens 0: NATURAL mode — raw question text, no padding; output
+    runs to natural EOS (--max-tokens acts only as a cap, ignore_eos off).
+    """
     questions = []
     with open(args.dataset) as f:
         for line in f:
@@ -57,6 +58,11 @@ def build_prompts(args) -> list[list[int]]:
                 break
     if len(questions) < args.num_prompts:
         raise SystemExit(f"dataset only has {len(questions)} questions < {args.num_prompts}")
+    if args.input_tokens <= 0:
+        return questions  # natural text prompts
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
     prompts = []
     for q in questions:
         ids = tok(q, add_special_tokens=True).input_ids
@@ -134,7 +140,7 @@ def main():
                 "model": args.model,
                 "prompt": prompts[i],
                 "max_tokens": args.max_tokens,
-                "ignore_eos": True,
+                "ignore_eos": args.input_tokens > 0,
                 "temperature": 0.0,
                 "stream": True,
                 "stream_options": {"include_usage": True},

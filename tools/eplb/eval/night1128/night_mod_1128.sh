@@ -19,8 +19,8 @@ MODEL=${MODEL:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731-32x32-noperm-h
 BATCHES=${BATCHES:-"8 16 24 32 48 64"}
 HEATS=${HEATS:-"100 500 1000 1500 2000 2500 3000"}
 EXP2_BATCH=${EXP2_BATCH:-32}
-IN_TOK=${IN_TOK:-128}
-OUT_TOK=${OUT_TOK:-256}
+IN_TOK=${IN_TOK:-0}
+OUT_TOK=${OUT_TOK:-512}
 N_PROMPTS=${N_PROMPTS:-1319}
 DATASET=${DATASET:-/mnt/share/w00608002/work/benchmark/ais_bench/datasets/gsm8k/test.jsonl}
 mkdir -p "$OUT"
