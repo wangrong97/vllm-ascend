@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Model-runner wiring for mixed-precision EPLB (plan-only rollout, async).
+"""Model-runner wiring for mixed-precision EPLB (plan + real migration, async).
 
 The MP-EPLB stack (``vllm_ascend.eplb.mp``) ships the controller, planner and
 migrator, but nothing drives them during serving. This module is the bridge:
@@ -24,9 +24,10 @@ carries an EPLB switch, so the driver injects it — each layer gets a
 update. The counter is a plain torch op on the forward path, so it is
 captured into decode graphs and replays with them.
 
-The controller runs in ``plan_only`` mode: accounting and planning run for
-real (every cycle logs load skew, moves and expected cost), but no placement
-or device mutation is applied.
+Real weight migration is the only mode: every heat window is planned and
+the moves are staged/installed (bring-up caveat: dispatch routing #5 and
+vacated-slot semantics #3 are not wired yet, so outputs during migration
+are incorrect — run on throwaway traffic until they land).
 """
 
 from __future__ import annotations
@@ -518,8 +519,8 @@ def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int
     """Build controller-level quant types from the checkpoint's experts.json.
 
     The controller keeps one global expert->type map (no per-layer dimension);
-    layer 0's layout is used as the representative. plan_only planning cost
-    estimates are insensitive to this choice. w13/w2 type sets are read
+    layer 0's layout is used as the representative (planning cost estimates
+    are insensitive to this choice). w13/w2 type sets are read
     independently (bring-up bug F, 11-25: the noperm-hot checkpoint has 4
     w13-mxfp4 but 61 w2-mxfp4 experts — mirroring w13 into w2 corrupted the
     down-projection byte geometry of 57 experts and the install copy_ died
@@ -542,38 +543,6 @@ def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int
         quant["w2"][int(e)] = "mxfp4"
     return quant
 
-
-def _resolve_plan_only() -> bool:
-    """MP_EPLB_PLAN_ONLY selects plan-only (default) vs real migration.
-
-    Real migration additionally requires MP_EPLB_MIGRATE_UNSAFE=1 until the
-    routing chain is wired (#5 dispatcher expert_map, #3 zero-count kernel
-    groups): without it the dispatch still routes by the linear baseline
-    while bank bytes move, i.e. silently wrong outputs. The escape hatch
-    exists for P1/P2 transfer-mechanics bring-up on throwaway traffic.
-    """
-    raw = os.environ.get("MP_EPLB_PLAN_ONLY", "1").strip().lower()
-    plan_only = raw not in ("0", "false", "no", "off")
-    if plan_only:
-        return True
-    if os.environ.get("MP_EPLB_MIGRATE_UNSAFE", "").strip() != "1":
-        raise RuntimeError(
-            "MP_EPLB_PLAN_ONLY=0 (real weight migration) requested, but the "
-            "routing chain is not wired yet: dispatcher expert_map still "
-            "routes by the linear baseline (#5) and the kernel has no "
-            "zero-count group support for vacated slots (#3). Serving real "
-            "traffic in this state yields silently wrong outputs. Set "
-            "MP_EPLB_MIGRATE_UNSAFE=1 explicitly for transfer-mechanics "
-            "bring-up on throwaway traffic only."
-        )
-    logger.warning(
-        "[mp-eplb] REAL MIGRATION enabled (bring-up): outputs will be "
-        "incorrect — dispatch routing (#5) and vacated-slot semantics (#3) "
-        "are not wired, and per-rank planning can diverge (no global window "
-        "all_reduce yet) which may hang unmatched P2P ops; use only to "
-        "validate P1 transfer + P2 index mechanics on throwaway traffic."
-    )
-    return False
 
 
 def create_mp_eplb_driver(model_runner):
@@ -598,7 +567,6 @@ def create_mp_eplb_driver(model_runner):
     )
     if not (options.enabled and options.dynamic):
         return None
-    plan_only = _resolve_plan_only()
 
     layers = {}
     local_to_global: dict[int, list[int]] = {}  # bank slot order -> global id
@@ -658,10 +626,9 @@ def create_mp_eplb_driver(model_runner):
     # Level-2 (the only form for real migration): ONE fused kernel
     # (ascend_eplb_record_expert_tokens) per layer replaces the 3-4 python
     # dispatch ops — 43 in-graph insertion points per decode step on the full
-    # model instead of 129-172. plan_only keeps the python form (CPU-testable).
-    use_fused = plan_only is False
+    # model instead of 129-172 (the only form; 2026-11-28).
     for row, weights in enumerate(layers.values()):
-        _patch_load_accounting(weights, counters[row], use_fused_op=use_fused)
+        _patch_load_accounting(weights, counters[row], use_fused_op=True)
 
     runtime = MPRuntime(
         options,
@@ -670,161 +637,164 @@ def create_mp_eplb_driver(model_runner):
         ep_rank=ep_rank,
         quant_types=quant_types,
         comm=None,
-        plan_only=plan_only,
     )
     runtime.controller.bind_geometry(
         hidden=model_cfg.hf_config.hidden_size,
         moe_intermediate=model_cfg.hf_config.moe_intermediate_size,
     )
-    if not plan_only:
-        # #2 fix: the P2 commit path writes weights.resident_mask (global
-        # expert space); production GS32ExpertWeights does not define it.
-        global_experts = local_n * ep_size
-        for weights in layers.values():
-            if not hasattr(weights, "resident_mask"):
-                weights.resident_mask = torch.zeros(
-                    global_experts, dtype=torch.bool, device=weights.device
-                )
-        # Byte geometry per layer: bank slot order (local ids) -> global id ->
-        # w13 quant type (w2 mirrors w13, plan-level simplification #4).
-        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout
-
-        layouts = {}
-        per_layer = _per_layer_quant_types(model_cfg.model, local_n * ep_size, len(layers))
-        for layer_idx, table in module_quant_types.items():
-            if table and all(proj in table for proj in ("w13", "w2")):
-                per_layer[layer_idx] = table
-
-        # Ground-truth per-slot types from the packed precision bitmaps
-        # (gate_w4/down_w4: bit i set = slot i is mxfp4; written at bank
-        # build and immutable). One EP all_gather makes every rank's slot
-        # types deterministically available everywhere — the inventory
-        # arithmetic kept drifting from the real packing (bug O-2).
-        import torch.distributed as dist
-
-        def _bitmap_types(bank, key):
-            words = bank[key]
-            types = []
-            for slot in range(local_n):
-                bit = (int(words[slot // 32].item()) >> (slot % 32)) & 1
-                types.append("mxfp4" if bit else "vq2")
-            return types
-
-        num_layers = len(layers)
-        bank_device = next(iter(layers.values())).device
-        mine = torch.zeros(2, num_layers, local_n, dtype=torch.uint8, device=bank_device)
-        for layer_idx, weights in layers.items():
-            bank = weights.full_ffn_bank
-            for pi, key in enumerate(("gate_w4", "down_w4")):
-                for slot, t in enumerate(_bitmap_types(bank, key)):
-                    mine[pi, layer_idx, slot] = 1 if t == "mxfp4" else 0
-        gathered = None
-        if ep_size > 1:
-            gathered = [torch.zeros_like(mine) for _ in range(ep_size)]
-            dist.all_gather(gathered, mine)
-        else:
-            gathered = [mine]
-
-        def slot_type(rank: int, layer: int, projection: str, slot: int) -> str:
-            pi = 0 if projection == "w13" else 1
-            bit = int(gathered[rank][pi, layer, slot].item())
-            return "mxfp4" if bit else "vq2"
-        for layer_idx, weights in layers.items():
-            global_ids = local_to_global[layer_idx]
-            layouts[layer_idx] = FullFFNBankLayout(
-                weights.specs,
-                weights.full_ffn_bank["expert_ids"],
-                lambda local, projection, _l=layer_idx: slot_type(ep_rank, _l, projection, local),
-                global_ids=global_ids,
+    # #2 fix: the P2 commit path writes weights.resident_mask (global
+    # expert space); production GS32ExpertWeights does not define it.
+    global_experts = local_n * ep_size
+    for weights in layers.values():
+        if not hasattr(weights, "resident_mask"):
+            weights.resident_mask = torch.zeros(
+                global_experts, dtype=torch.bool, device=weights.device
             )
+    # Byte geometry per layer: bank slot order (local ids) -> global id ->
+    # w13 quant type (w2 mirrors w13, plan-level simplification #4).
+    from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNBankLayout
 
-        def byte_compatible(layer: int, move) -> bool:
-            """Deterministic on EVERY rank (bring-up bug H, 11-25): verdicts
-            derived only from the global per-layer type table and the linear
-            baseline arithmetic (slot i on rank r packs expert r*L+i), never
-            from this rank's own layout — a rank-local judgement could
-            disagree across ranks, skip one side of a P2P pair and wedge the
-            peer's wait(). An endpoint is installable iff the arriving
-            expert's per-projection byte size equals the slot's packed
-            baseline size on that layer."""
-            table_l = per_layer[layer]
+    layouts = {}
+    per_layer = _per_layer_quant_types(model_cfg.model, local_n * ep_size, len(layers))
+    for layer_idx, table in module_quant_types.items():
+        if table and all(proj in table for proj in ("w13", "w2")):
+            per_layer[layer_idx] = table
 
-            def endpoint_ok(arriving, rank, slot) -> bool:
-                if arriving is None:
-                    return True
-                for projection in ("w13", "w2"):
-                    slot_t = slot_type(rank, layer, projection, slot)
-                    arriving_t = table_l[projection].get(arriving, "vq2")
-                    if slot_t != arriving_t:
-                        return False
-                return True
+    # Ground-truth per-slot types from the packed precision bitmaps
+    # (gate_w4/down_w4: bit i set = slot i is mxfp4; written at bank
+    # build and immutable). One EP all_gather makes every rank's slot
+    # types deterministically available everywhere — the inventory
+    # arithmetic kept drifting from the real packing (bug O-2).
+    import torch.distributed as dist
 
-            return endpoint_ok(move.expert_id, move.dst_rank, move.dst_slot) and endpoint_ok(
-                move.evicted_expert, move.src_rank, move.src_slot
-            )
+    def _bitmap_types(bank, key):
+        words = bank[key]
+        types = []
+        for slot in range(local_n):
+            bit = (int(words[slot // 32].item()) >> (slot % 32)) & 1
+            types.append("mxfp4" if bit else "vq2")
+        return types
 
-        runtime.controller.executor.compat_checker = byte_compatible
-        from vllm.distributed import get_ep_group
+    num_layers = len(layers)
+    bank_device = next(iter(layers.values())).device
+    mine = torch.zeros(2, num_layers, local_n, dtype=torch.uint8, device=bank_device)
+    for layer_idx, weights in layers.items():
+        bank = weights.full_ffn_bank
+        for pi, key in enumerate(("gate_w4", "down_w4")):
+            for slot, t in enumerate(_bitmap_types(bank, key)):
+                mine[pi, layer_idx, slot] = 1 if t == "mxfp4" else 0
+    gathered = None
+    if ep_size > 1:
+        gathered = [torch.zeros_like(mine) for _ in range(ep_size)]
+        dist.all_gather(gathered, mine)
+    else:
+        gathered = [mine]
 
-        # dist.P2POp needs the underlying torch ProcessGroup; get_ep_group()
-        # returns vllm's GroupCoordinator wrapper (bring-up bug A, 11-24).
-        ep_group = get_ep_group().device_group
-        runtime.enable_real_migration(
-            ep_group,
-            lambda layer: layers[layer].full_ffn_bank,
-            lambda layer: layouts[layer],
-            type_getter=lambda layer, gid, proj, fallback:
-                per_layer[layer][proj].get(gid, fallback),
+    def slot_type(rank: int, layer: int, projection: str, slot: int) -> str:
+        pi = 0 if projection == "w13" else 1
+        bit = int(gathered[rank][pi, layer, slot].item())
+        return "mxfp4" if bit else "vq2"
+    for layer_idx, weights in layers.items():
+        global_ids = local_to_global[layer_idx]
+        layouts[layer_idx] = FullFFNBankLayout(
+            weights.specs,
+            weights.full_ffn_bank["expert_ids"],
+            lambda local, projection, _l=layer_idx: slot_type(ep_rank, _l, projection, local),
+            global_ids=global_ids,
         )
-        # Plan consistency: all_reduce ring windows so every rank plans from
-        # the same global load view (bring-up round 3 blocker, 11-24) —
-        # wired onto the driver's worker after construction below.
-        # P2 index sync mode: bring-up (UNSAFE) defaults to keeping the device
-        # index tensors at the linear baseline — a partial post-swap rewrite
-        # leaves -1/cleared slots that destabilize the identity-route path
-        # before #5 lands. MP_EPLB_P2_SYNC=1 forces the guarded rewrite.
-        p2_sync = os.environ.get("MP_EPLB_P2_SYNC", "0").strip().lower() in ("1", "true", "yes")
-        if not p2_sync:
-            runtime.controller.executor.device_index_writer = None
-            logger.warning(
-                "[mp-eplb] P2 index sync DISABLED (bring-up): device indexes stay at "
-                "the linear baseline while bytes move; set MP_EPLB_P2_SYNC=1 to enable "
-                "the guarded post-migration rewrite."
-            )
+
+    def byte_compatible(layer: int, move) -> bool:
+        """Deterministic on EVERY rank (bring-up bug H, 11-25): verdicts
+        derived only from the global per-layer type table and the linear
+        baseline arithmetic (slot i on rank r packs expert r*L+i), never
+        from this rank's own layout — a rank-local judgement could
+        disagree across ranks, skip one side of a P2P pair and wedge the
+        peer's wait(). An endpoint is installable iff the arriving
+        expert's per-projection byte size equals the slot's packed
+        baseline size on that layer."""
+        table_l = per_layer[layer]
+
+        def endpoint_ok(arriving, rank, slot) -> bool:
+            if arriving is None:
+                return True
+            for projection in ("w13", "w2"):
+                slot_t = slot_type(rank, layer, projection, slot)
+                arriving_t = table_l[projection].get(arriving, "vq2")
+                if slot_t != arriving_t:
+                    return False
+            return True
+
+        return endpoint_ok(move.expert_id, move.dst_rank, move.dst_slot) and endpoint_ok(
+            move.evicted_expert, move.src_rank, move.src_slot
+        )
+
+    runtime.controller.executor.compat_checker = byte_compatible
+    from vllm.distributed import get_ep_group
+
+    # dist.P2POp needs the underlying torch ProcessGroup; get_ep_group()
+    # returns vllm's GroupCoordinator wrapper (bring-up bug A, 11-24).
+    ep_group = get_ep_group().device_group
+    runtime.enable_real_migration(
+        ep_group,
+        lambda layer: layers[layer].full_ffn_bank,
+        lambda layer: layouts[layer],
+        type_getter=lambda layer, gid, proj, fallback:
+            per_layer[layer][proj].get(gid, fallback),
+    )
+    # Plan consistency: all_reduce ring windows so every rank plans from
+    # the same global load view (bring-up round 3 blocker, 11-24) —
+    # wired onto the driver's worker after construction below.
+    # P2 index sync mode: bring-up (UNSAFE) defaults to keeping the device
+    # index tensors at the linear baseline — a partial post-swap rewrite
+    # leaves -1/cleared slots that destabilize the identity-route path
+    # before #5 lands. MP_EPLB_P2_SYNC=1 forces the guarded rewrite.
+    p2_sync = os.environ.get("MP_EPLB_P2_SYNC", "0").strip().lower() in ("1", "true", "yes")
+    if not p2_sync:
+        runtime.controller.executor.device_index_writer = None
+        logger.warning(
+            "[mp-eplb] P2 index sync DISABLED (bring-up): device indexes stay at "
+            "the linear baseline while bytes move; set MP_EPLB_P2_SYNC=1 to enable "
+            "the guarded post-migration rewrite."
+        )
     logger.warning(
-        "[mp-eplb] driver created (async): mode=%s plan_only=%s layers=%d experts=%d "
+        "[mp-eplb] driver created (async): mode=%s layers=%d experts=%d "
         "ep=%d/%d heat_window=%d steps",
-        options.mode, plan_only, len(layers), local_n * ep_size, ep_rank, ep_size,
+        options.mode, len(layers), local_n * ep_size, ep_rank, ep_size,
         runtime.controller._heat_steps(),
+    )
+    logger.warning(
+        "[mp-eplb] REAL MIGRATION is the only mode (plan-only removed "
+        "2026-11-28): dispatch routing (#5) and vacated-slot semantics (#3) "
+        "are not wired yet — outputs during migration cycles are incorrect; "
+        "use throwaway traffic until they land."
     )
     driver = MpEplbDriver(
         runtime, ep_size, ep_rank, counters=counters, window_pair=window_pair,
     )
-    if not plan_only:
-        # Control-plane group: prefer the EP coordinator's gloo cpu_group
-        # (baseline discipline); fall back to the device group only when no
-        # CPU counterpart exists.
-        control_group = getattr(get_ep_group(), "cpu_group", None)
-        if control_group is None:
-            control_group = ep_group
-            logger.warning(
-                "[mp-eplb] EP group has no cpu_group; window aggregation falls "
-                "back to the DEVICE group (wedge-risk form) "
-                "- check parallel state init"
-            )
-        driver._worker.enable_global_window_consistency(control_group)
-        # Routing remap (#5 wiring via the existing v1 log2phy hook): tokens
-        # for a migrated expert are re-addressed to its new (rank, slot) by
-        # `topk_ids = log2phy[topk_ids]` in AscendRoutedExperts. One shared
-        # identity-initialized device tensor per model; the driver refreshes
-        # its values from the placement mirror after each drained cycle.
-        device = next(iter(layers.values())).device
-        remap = torch.arange(local_n * ep_size, dtype=torch.int64, device=device)
-        for module in routed_modules:
-            module.log2phy = remap
-        driver._routing_remap = remap
+    # Control-plane group: prefer the EP coordinator's gloo cpu_group
+    # (baseline discipline); fall back to the device group only when no
+    # CPU counterpart exists.
+    control_group = getattr(get_ep_group(), "cpu_group", None)
+    if control_group is None:
+        control_group = ep_group
         logger.warning(
-            "[mp-eplb] routing remap armed: log2phy attached to %d MoE module(s) "
-            "(identity until the first migrated cycle commits)", len(routed_modules),
+            "[mp-eplb] EP group has no cpu_group; window aggregation falls "
+            "back to the DEVICE group (wedge-risk form) "
+            "- check parallel state init"
         )
+    driver._worker.enable_global_window_consistency(control_group)
+    # Routing remap (#5 wiring via the existing v1 log2phy hook): tokens
+    # for a migrated expert are re-addressed to its new (rank, slot) by
+    # `topk_ids = log2phy[topk_ids]` in AscendRoutedExperts. One shared
+    # identity-initialized device tensor per model; the driver refreshes
+    # its values from the placement mirror after each drained cycle.
+    device = next(iter(layers.values())).device
+    remap = torch.arange(local_n * ep_size, dtype=torch.int64, device=device)
+    for module in routed_modules:
+        module.log2phy = remap
+    driver._routing_remap = remap
+    logger.warning(
+        "[mp-eplb] routing remap armed: log2phy attached to %d MoE module(s) "
+        "(identity until the first migrated cycle commits)", len(routed_modules),
+    )
     return driver

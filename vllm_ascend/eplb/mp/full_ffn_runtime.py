@@ -396,8 +396,7 @@ class HCCLCommBackend(CommBackend):
 class MPRuntime:
     """Per-rank bridge: controller <-> GS32ExpertWeights layers."""
 
-    def __init__(self, options, layers, *, ep_size: int, ep_rank: int, quant_types, comm=None,
-                 plan_only: bool = False):
+    def __init__(self, options, layers, *, ep_size: int, ep_rank: int, quant_types, comm=None):
         from .controller import MPEplbController
 
         first = next(iter(layers.values()))
@@ -410,7 +409,6 @@ class MPRuntime:
             quant_types=quant_types,
             num_layers=len(layers),
             comm=comm,
-            plan_only=plan_only,
         )
         self.controller.executor.device_index_writer = self._sync_device_indexes
         # Local-slot -> global-expert mapping per layer (identical across

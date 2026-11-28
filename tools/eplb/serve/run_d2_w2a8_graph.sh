@@ -10,9 +10,9 @@
 #   MODEL            模型目录(默认=减层 identity L12, 见 eval/run_d2_ab_profiling.sh)
 #   DEVICES          ASCEND_RT_VISIBLE_DEVICES(默认 4,5)
 #   PORT             服务端口(默认 9003)
-#   EPLB_MODE=off|dynamic   混精 eplb 注入(默认 off)
+#   EPLB_MODE=off|dynamic   混精 eplb 注入(默认 off); dynamic = 规划+真实搬运
+#                           (plan-only 形态已删除, 2026-11-28)
 #   EPLB_OPTIONS     MP_EPLB_OPTIONS_JSON 内容(swap-only 建议 R_vq2=0,R_mx4=0)
-#   EPLB_MIGRATE=1   真实搬运(MP_EPLB_PLAN_ONLY=0); 须同设 EPLB_MIGRATE_UNSAFE=1
 #   PROF_DIR         profiling 输出目录(设置即注入 --profiler-config, 暴露
 #                    /start_profile /stop_profile; 不设=零开销)
 #   KV_BYTES/MAX_LEN/MAX_SEQS/MEM_UTIL  资源旋钮(默认按减层模型收缩)
@@ -65,12 +65,9 @@ export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 # ---- eplb 环境注入(switch 源=MP_EPLB_*; 见 eplb_mp_driver.create_mp_eplb_driver) ----
+# dynamic 即规划+真实搬运(plan-only 已删除), 无额外开关
 EPLB_ENV=()
 [[ "$EPLB_MODE" != "off" ]] && EPLB_ENV+=(MP_EPLB_MODE="$EPLB_MODE" MP_EPLB_OPTIONS_JSON="$EPLB_OPTIONS")
-if [[ "${EPLB_MIGRATE:-0}" == "1" ]]; then
-  EPLB_ENV+=("MP_EPLB_PLAN_ONLY=0")
-  [[ -n "${EPLB_MIGRATE_UNSAFE:-}" ]] && EPLB_ENV+=("MP_EPLB_MIGRATE_UNSAFE=$EPLB_MIGRATE_UNSAFE")
-fi
 
 # ---- profiling 插槽 ----
 PROF_WITH_STACK=${PROF_WITH_STACK:-false}

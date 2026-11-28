@@ -8,7 +8,7 @@
 # 本编排在 2 张空闲卡(默认 4,5)上用减层模型对照:
 #
 #   off      EPLB 关闭(基线)
-#   dyn_opt  优化后实现(ring 累计 + 融合算子), EPLB_MIGRATE=1 + UNSAFE=1,
+#   dyn_opt  优化后唯一实现(ring 累计 + 融合算子 + 真实搬运, plan-only 已删除),
 #            swap-only R=0(与 eplb_pd8_eplb_1125 同口径)
 #
 # 判读: dyn_opt-off = 优化后 EPLB 完整开销(含真实搬运)。

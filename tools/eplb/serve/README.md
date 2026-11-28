@@ -82,6 +82,7 @@ MODEL=...-L12 DEVICES=4,5 PORT=9003 EPLB_MODE=dynamic EPLB_MIGRATE=1 EPLB_MIGRAT
 ```
 
 与 PD 脚本的差异：无 `--kv-transfer-config`/proxy；资源旋钮按减层模型收缩
-（`MAX_LEN=8192`、`KV_BYTES=8GiB`）。混精 eplb driver 只有优化后实现
-（ring 累计 + 融合记账算子，2026-11-28 起开关删除、旧 per_step 路径移除）。
+（`MAX_LEN=8192`、`KV_BYTES=8GiB`）。混精 eplb driver 只有优化后实现：
+`EPLB_MODE=dynamic` 即规划+真实搬运（ring 累计 + 融合记账算子；plan-only、
+FLUSH/FUSED_ACCOUNTING 开关均于 2026-11-28 删除）。
 压测端点用 ais_bench `--host-port 9003` 覆盖（无需改 benchmark 配置）。

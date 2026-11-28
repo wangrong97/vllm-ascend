@@ -350,39 +350,6 @@ class TestFullFFNRuntimeWiring:
         assert torch.equal(bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]], source)
 
 
-class TestRealMigrationGating:
-    """MP_EPLB_PLAN_ONLY / MP_EPLB_MIGRATE_UNSAFE switch matrix."""
-
-    def _resolve(self, monkeypatch, plan_only, unsafe):
-        from vllm_ascend.worker.v2.eplb_mp_driver import _resolve_plan_only
-
-        monkeypatch.delenv("MP_EPLB_PLAN_ONLY", raising=False)
-        monkeypatch.delenv("MP_EPLB_MIGRATE_UNSAFE", raising=False)
-        if plan_only is not None:
-            monkeypatch.setenv("MP_EPLB_PLAN_ONLY", plan_only)
-        if unsafe is not None:
-            monkeypatch.setenv("MP_EPLB_MIGRATE_UNSAFE", unsafe)
-        return _resolve_plan_only()
-
-    def test_default_is_plan_only(self, monkeypatch):
-        assert self._resolve(monkeypatch, None, None) is True
-
-    def test_explicit_plan_only_values(self, monkeypatch):
-        for value in ("1", "true", "yes", "on"):
-            assert self._resolve(monkeypatch, value, "1") is True
-
-    def test_migrate_without_unsafe_refuses(self, monkeypatch):
-        from vllm_ascend.worker.v2.eplb_mp_driver import _resolve_plan_only
-
-        monkeypatch.delenv("MP_EPLB_MIGRATE_UNSAFE", raising=False)
-        monkeypatch.setenv("MP_EPLB_PLAN_ONLY", "0")
-        with pytest.raises(RuntimeError, match="MP_EPLB_MIGRATE_UNSAFE"):
-            _resolve_plan_only()
-
-    def test_migrate_with_unsafe_ack(self, monkeypatch):
-        assert self._resolve(monkeypatch, "0", "1") is False
-
-
 class TestStagingCapacityAndInstall:
     def _fill_move(self, expert, dst_rank, dst_slot):
         return type("M", (), {

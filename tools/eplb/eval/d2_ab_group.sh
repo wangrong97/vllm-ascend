@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # d2_ab_group.sh — 双卡单组采集: 起服 -> 冒烟 -> warmup -> profiling 压测 -> 归档 -> 清场
-# 用法: d2_ab_group.sh <tag> <eplb_mode> [plan]
+# 用法: d2_ab_group.sh <tag> <eplb_mode>
 #   tag          组名(off|dyn_opt), 也是输出子目录名
-#   eplb_mode    off|dynamic
-#   plan         可选字面量 "plan" = plan_only(只规划不搬运, 不设 EPLB_MIGRATE)
-# 说明: MP_EPLB_FLUSH/MP_EPLB_FUSED_ACCOUNTING 开关已删除(2026-11-28),
-#   driver 只有优化后实现(ring 累计 + 融合记账算子); 旧 per_step 路径在 EP2
-#   下确定性 wedge, 已连带移除。
+#   eplb_mode    off|dynamic (dynamic = 规划+真实搬运, plan-only 已删除)
+# 说明: MP_EPLB_FLUSH/MP_EPLB_FUSED_ACCOUNTING/MP_EPLB_PLAN_ONLY 开关均已删除
+#   (2026-11-28), driver 只有优化后实现(ring 累计 + 融合记账算子 + 真实搬运)。
 # 依赖环境变量(通常由 run_d2_ab_profiling.sh 设置):
 #   OUT           输出根目录   MODEL 减层模型   DEVICES 卡列表   PORT 端口
 #   NUM_PROMPTS   profiling 压测条数(默认 64)   WARMUP_PROMPTS 预热条数(默认 8)
@@ -14,7 +12,7 @@
 #                 profiling/} + .done|.failed
 set -uo pipefail
 
-TAG=$1; MODE=$2; PLAN=${3:-real}
+TAG=$1; MODE=$2
 REPO=/mnt/share/w00608002/work/eplb/vllm-ascend
 OUT=${OUT:-/mnt/share/w00608002/work/eplb/output/d2_ab_levels_1128}
 MODEL=${MODEL:?需 MODEL(减层模型目录)}
@@ -56,13 +54,10 @@ clean_local() {
   done
 }
 
-# ---- 组装 eplb 环境 ----
+# ---- 组装 eplb 环境(dynamic = 规划+真实搬运, 无额外开关) ----
 ENVS=(MODEL="$MODEL" DEVICES="$DEVICES" PORT="$PORT" EPLB_MODE="$MODE" PROF_DIR="$GDIR/profiling")
 if [[ "$MODE" != "off" ]]; then
   ENVS+=(EPLB_OPTIONS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}')
-  if [[ "$PLAN" == "real" ]]; then
-    ENVS+=(EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1)
-  fi
 fi
 
 fail() { log "FAILED: $*"; touch "$GDIR/.failed"; exit 1; }
@@ -95,7 +90,7 @@ log "HBM 基线: cards=[${DEVS[*]}] hbm=[${BASE_HBM[*]}] (MB)"
 cd "$REPO"
 env "${ENVS[@]}" nohup bash tools/eplb/serve/run_d2_w2a8_graph.sh > "$GDIR/serve.log" 2>&1 &
 SERVE_WRAPPER=$!
-log "serve wrapper pid=$SERVE_WRAPPER mode=$MODE plan=$PLAN"
+log "serve wrapper pid=$SERVE_WRAPPER mode=$MODE"
 
 READY=0
 for i in $(seq 1 40); do
@@ -155,7 +150,7 @@ python3 "$REPO/tools/eplb/collect/eplb_tools/mp_cycle_summary.py" \
 # 客户端指标行(ais_bench 表格, '│' 分割: $4=Average ... $10=P99)
 parse_metric() { grep -a "│ $2 " "$GDIR/$1" 2>/dev/null | head -1 | awk -F'│' -v f="$3" '{gsub(/^ +| +$/,"",$f); print $f}'; }
 {
-  echo "tag=$TAG mode=$MODE plan=$PLAN"
+  echo "tag=$TAG mode=$MODE"
   echo "TPOT_avg=$(parse_metric press_prof.log TPOT 4)"
   echo "TPOT_p99=$(parse_metric press_prof.log TPOT 10)"
   echo "ITL_avg=$(parse_metric press_prof.log ITL 4)"

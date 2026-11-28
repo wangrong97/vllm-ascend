@@ -63,15 +63,9 @@ class MPEplbController:
         layer_load_hook=None,
         comm=None,
         cost_table: CostTable | None = None,
-        plan_only: bool = False,
     ):
         self.options = options
         self.enabled = options.enabled
-        # plan_only: run accounting + planning but never touch placements or
-        # device indexes — the migrate phase is logged and skipped. Used to
-        # validate the slow ring on production traffic before enabling real
-        # weight migration.
-        self.plan_only = plan_only
         self.num_experts = num_experts
         self.ep_size = ep_size
         self.ep_rank = ep_rank
@@ -200,8 +194,6 @@ class MPEplbController:
         if not (self.enabled and self.options.dynamic):
             return
         if self.phase == PHASE_MIGRATE:
-            if self.plan_only:
-                return
             if self._plan_units:
                 layer, moves = self._plan_units[self._migrate_layer]
             else:
@@ -222,18 +214,6 @@ class MPEplbController:
         if self.phase == PHASE_HEAT and self._heat_done():
             self._run_planning()
         elif self.phase == PHASE_MIGRATE:
-            if self.plan_only:
-                # Log the would-be migration and finish the cycle without
-                # touching placements/device indexes.
-                total_moves = sum(len(m) for m in self._plan_moves_by_layer.values())
-                logger.info(
-                    "[mp-eplb] cycle=%d plan-only: would migrate %d move(s) across %d layer(s), "
-                    "expected_cost=%s",
-                    self.cycle_count, total_moves, self.num_layers,
-                    self.last_expected_cost,
-                )
-                self._finish_cycle_plan_only()
-                return
             unit_layer = self._plan_units[self._migrate_layer][0] if self._plan_units else self._migrate_layer
             result = self.executor.commit_layer(unit_layer)
             self._cycle_applied += len(result.applied)
@@ -344,20 +324,6 @@ class MPEplbController:
         # the EWMA snapshot (doc C.3 / E1: the only place weights change).
         for split in self.split_tables.values():
             split.refresh_weights(self._rank_shares_snapshot())
-        self._window_rows = {e: {} for e in range(self.num_experts)}
-        self._window_launches = {e: 0 for e in range(self.num_experts)}
-        self.step = 0
-        self.phase = PHASE_HEAT
-        self.cycle_count += 1
-
-    def _finish_cycle_plan_only(self) -> None:
-        """Reset the window and phase without applying any placement change.
-
-        Placements stay at the linear baseline, so the next planning cycle
-        observes the same starting state (identical input -> identical plan
-        across ranks, which also keeps ranks consistent for a later switch
-        from plan_only to real migration).
-        """
         self._window_rows = {e: {} for e in range(self.num_experts)}
         self._window_launches = {e: 0 for e in range(self.num_experts)}
         self.step = 0

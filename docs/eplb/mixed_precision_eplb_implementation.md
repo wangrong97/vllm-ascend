@@ -39,11 +39,11 @@
 | `planner.py` | `ReplicaAllocator`(阶段 A)、`TCSBPlanner`(阶段 B)、`ExpertMove`、`MigrationPlan`、`primary_rank()` | 冗余分配(摊派贪心)与同类型交换规划 |
 | `split_table.py` | `SplitTable`、`weighted_pick()` | 快环分流:route/weight/cdf/ewma 四张固定形状表 + 确定性加权哈希选择 |
 | `migrator.py` | `BundleSpec`、`P2POp`、`CommBackend`/`InMemoryCommBackend`、`MigrationExecutor`(`MoveStage`) | bundle 级搬运:evict→swap→fill 两阶段提交状态机(通信后端可注入) |
-| `controller.py` | `MPEplbController` | 慢环周期状态机;**新增 `plan_only` 模式与逐 cycle 可观测日志**(见链⑤) |
+| `controller.py` | `MPEplbController` | 慢环周期状态机;逐 cycle 可观测日志(`plan_only` 模式已删除,2026-11-28,动态=规划+真实搬运) |
 | **`full_ffn_runtime.py`** | `FullFFNBankSlicer`、`FullFFNStaging`、`HCCLCommBackend`、`MPRuntime` | **full-FFN bank 生产接线件**:打包 bank 字节区间切片、staging 装载、HCCL batch isend/irecv、每 rank 桥接层 |
 | `__init__.py` | — | 包导出 |
 
-### 1.2 运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`(异步 plan-only)
+### 1.2 运行时接线:`vllm_ascend/worker/v2/eplb_mp_driver.py`(异步,规划+真实搬运)
 
 | 对象 | 职责 |
 | --- | --- |
@@ -113,15 +113,15 @@ NPUModelRunner.load_model() 末尾                       # worker/v2/model_runne
        ├─ 非 (enabled and dynamic) → return None        # off/static 两类都不建 driver
        ├─ 遍历 model.named_modules() 找 vq2a8_weights → layers{layer_idx: weights}
        │   (ep_size/ep_rank 取自模块属性 vq2a8_ep_size / vq2a8_ep_rank)
-       ├─ ring: 共享计数器+双窗口 → 每层 _patch_load_accounting(weights, 行视图)  # ★链②
-       ├─ MPRuntime(options, layers, ep_size, ep_rank,
-       │            quant_types, comm=None, plan_only=_resolve_plan_only())
+       ├─ ring: 共享计数器+双窗口 → 每层 _patch_load_accounting(weights, 行视图, 融合算子)  # ★链②
+       ├─ MPRuntime(options, layers, ep_size, ep_rank, quant_types, comm=None)
        │   └─ controller.bind_geometry(hidden, moe_intermediate)   # 字节核算
-       └─ 真实迁移: 位图 ground truth/compat 门/HCCL backend/log2phy 挂载(链①)
-          → return MpEplbDriver(runtime, ep_size, ep_rank, flush_mode, counters, window_pair)
+       └─ 真实迁移(唯一形态, plan-only 已删除): 位图 ground truth/compat 门/
+          HCCL backend/log2phy 挂载/gloo 窗口聚合(链①)
+          → return MpEplbDriver(runtime, ep_size, ep_rank, counters, window_pair)
 ```
 
-要点:开关只解析一次(driver 创建时);运行期所有分支只判断 `options.*` / `plan_only`。**static 模式当前生产路径不驱动**(`create_mp_eplb_driver` 对非 dynamic 一律返回 None;`run_static_once()` 仅测试/手工调用)。
+要点:开关只解析一次(driver 创建时);运行期所有分支只判断 `options.*`。**static 模式当前生产路径不驱动**(`create_mp_eplb_driver` 对非 dynamic 一律返回 None;`run_static_once()` 仅测试/手工调用)。
 
 ### 3.3 每步驱动点
 
@@ -161,17 +161,18 @@ NPUModelRunner.execute_model() 返回前                   # model_runner.py:848
 ```
 create_mp_eplb_driver(model_runner)                     # eplb_mp_driver.py
   ├─ 开关解析: MP_EPLB_MODE/OPTIONS_JSON → options
-  │            MP_EPLB_PLAN_ONLY(默认1) → 0 且无 MP_EPLB_MIGRATE_UNSAFE=1 → 启动即拒绝
-  │            MP_EPLB_P2_SYNC(默认0);  (FLUSH/FUSED_ACCOUNTING 开关已删除, ring+融合为唯一形态)
+  │            MP_EPLB_P2_SYNC(默认0)
+  │            (PLAN_ONLY/MIGRATE_UNSAFE/FLUSH/FUSED_ACCOUNTING 开关均已删除:
+  │             dynamic=规划+真实搬运[唯一形态], ring 累计+融合算子)
   ├─ layers = {layer_idx: weights}                      # named_modules 找 vq2a8_weights
   │  同时收集: local_to_global(bank 槽序→全局 id, 保留 inventory 序, 不排序)
   │            inventories(全量逐层 inventory) / module_quant_types(逐层 ground truth)
   │            routed_modules(AscendRoutedExperts 模块, 供 log2phy 挂载)
   ├─ ring 模式: 共享计数器 counters[L, 本地专家](int64, device) + 双窗口 window[2][W,L,E]
-  ├─ ★ for row, weights: _patch_load_accounting(weights, counters[row] 行视图)
-  │     counted_apply = 原 apply 之后 moe_load[:n].add_(counts)   # 图内累加, 地址恒定
-  ├─ MPRuntime(..., plan_only) + bind_geometry
-  └─ 真实迁移分支(plan_only=False):
+  ├─ ★ for row, weights: _patch_load_accounting(weights, counters[row] 行视图, use_fused_op=True)
+  │     fused_counted_apply = 原 apply 之后 ascend_eplb_record_expert_tokens(融合核) # 图内, 地址恒定
+  ├─ MPRuntime(...) + bind_geometry
+  └─ 真实迁移(唯一形态, 无条件执行):
        resident_mask 补齐(#2) → 逐层 FullFFNBankLayout(偏移按 bank 精度位图推导)
        → ★位图 ground truth: 读本 rank gate_w4/down_w4(逐槽 mxfp4 位, 打包时写死)
          + EP all_gather → 全 rank 确定性共享 slot_type(rank, layer, proj, slot)
