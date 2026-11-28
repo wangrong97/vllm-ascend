@@ -2,7 +2,7 @@
 # night_mod_1128.sh — 夜间双实验编排(2026-11-29 00:00 起)
 #
 # 实验1: vllm 服务侧并发扫描 batch = 8/16/24/32/48/64
-#   每组: off 与 混精eplb 热点专家交换(swap-only, tau_slow=0.005 保证提案)
+#   每组: off 与 混精eplb 热点专家交换(swap-only, 默认 tau_slow=0.05: 有真实失衡(>5%)才搬运)
 #   每组两遍(防波动, 同一 serve 连续两轮 press), 定长输入128/输出512(ignore_eos)
 # 实验2: 固定 batch=32, 规划周期 heat_steps = 100/500/1000/1500/2000/2500/3000
 #   分组/重复同实验1(EPLB_OPTIONS.heat_steps 控制, 基线=两组的 off)
@@ -100,7 +100,7 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
   [[ -f "$gdir/rep2_summary.json" ]] && touch "$gdir/.done" && log "==== $exp/$point/$mode 完成 ====" || { touch "$gdir/.failed"; return 1; }
 }
 
-SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05,"tau_slow":0.005}'
+SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
 
 # ---- 实验1: 并发扫描 ----
 for b in $BATCHES; do
