@@ -151,7 +151,10 @@ NPUModelRunner.execute_model() 返回前                   # model_runner.py:848
 
 ## 5. 生效路径详解(六条链)
 
-> 当前实现形态:ring 计数窗口(默认)+ 真实搬运执行链(§12 台账收敛后)。`MP_EPLB_FLUSH=per_step` 可回退 v4 逐步形态。
+> 当前实现形态:ring 计数窗口(累计模式,**唯一形态**)+ 真实搬运执行链(§12 台账收敛后)。
+> 2026-11-28 起 `MP_EPLB_FLUSH`/`MP_EPLB_FUSED_ACCOUNTING` 开关删除——v4 逐步形态
+> 在 EP2 下确定性 wedge(首窗口瞬时计数致双 rank 规划发散→swap 重复暂存),已连带移除;
+> 融合记账算子成为真实搬运模式下的唯一记账形态。
 
 ### 5.1 链①:driver 创建(加载期,一次)
 
@@ -159,7 +162,7 @@ NPUModelRunner.execute_model() 返回前                   # model_runner.py:848
 create_mp_eplb_driver(model_runner)                     # eplb_mp_driver.py
   ├─ 开关解析: MP_EPLB_MODE/OPTIONS_JSON → options
   │            MP_EPLB_PLAN_ONLY(默认1) → 0 且无 MP_EPLB_MIGRATE_UNSAFE=1 → 启动即拒绝
-  │            MP_EPLB_FLUSH = ring(默认)|per_step;  MP_EPLB_P2_SYNC(默认0)
+  │            MP_EPLB_P2_SYNC(默认0);  (FLUSH/FUSED_ACCOUNTING 开关已删除, ring+融合为唯一形态)
   ├─ layers = {layer_idx: weights}                      # named_modules 找 vq2a8_weights
   │  同时收集: local_to_global(bank 槽序→全局 id, 保留 inventory 序, 不排序)
   │            inventories(全量逐层 inventory) / module_quant_types(逐层 ground truth)
@@ -528,7 +531,7 @@ TPOT 45.6→51.4ms,104 cycle 正常运行 0 失败;残余 ~5.8ms 归因主线程
 
 生产化路径(数据支持):降频 flush(窗口边界才传,÷43)+ stack/zero 移出主 stream(独立 stream 提交+事件对齐)+ 向量化窗口构建 → 开销可从 ~6ms/步降到 <0.5ms/步(<1%),此后 dynamic 与 off 的差距只剩 planner 决策质量本身。该路线已被 DeepInfer 生产实现验证(计数驻留 device、每步仅窗口写入+清零、边界一次 all_reduce、向量化 planner、inplace shuffle),逐项对照与可移植点见《[DeepInfer_EPLB算法设计分析](DeepInfer_EPLB算法设计分析.md)》。
 
-**降频 flush 已实施(2026-11-23,ring 形态,`MP_EPLB_FLUSH=ring` 默认)**:计数改为单个常驻 device 共享张量 `[43 层, 本地专家]`(各层持行视图,in-graph `add_` 不变),每步仅提交 **2 个异步 device op**(`window[i].copy_(counters)` + `counters.zero_()`,DeepInfer `step()` 同构);D2H 只在 heat 窗口边界(每 43 步)发生,双窗口缓冲防跨 stream 竞争(在途未完则丢弃该窗口并告警,绝不阻塞 decode);边界后由后台线程逐行重放 43 个 `record_step`——launches/窗口语义与逐步形态逐位等价(CPU 测试 `test_ring_feeding_equals_legacy_per_step_feeding` 验证)。回退开关 `MP_EPLB_FLUSH=per_step` 恢复 v4 形态。**预期消掉 v4 残余 ~5.8ms/步的 stack 排队(86 op→2 op),待真机重新标定 §9.6 的数字。**
+**降频 flush 已实施(2026-11-23,ring 形态,`MP_EPLB_FLUSH=ring` 默认)**:计数改为单个常驻 device 共享张量 `[43 层, 本地专家]`(各层持行视图,in-graph `add_` 不变),每步仅提交 **2 个异步 device op**(`window[i].copy_(counters)` + `counters.zero_()`,DeepInfer `step()` 同构);D2H 只在 heat 窗口边界(每 43 步)发生,双窗口缓冲防跨 stream 竞争(在途未完则丢弃该窗口并告警,绝不阻塞 decode);边界后由后台线程逐行重放 43 个 `record_step`——launches/窗口语义与逐步形态逐位等价(CPU 测试 `test_ring_feeding_equals_legacy_per_step_feeding` 验证)。(2026-11-28 注:per_step 回退开关与 v4 逐步形态已删除,ring 累计为唯一实现——per_step 首窗口瞬时计数在 EP2 下致双 rank 规划发散而 wedge;同日层次1 升级为累计模式[窗口边界一次快照+清零],层次2 融合记账算子为真实搬运唯一形态。)**预期消掉 v4 残余 ~5.8ms/步的 stack 排队(86 op→2 op),待真机重新标定 §9.6 的数字。**
 
 ---
 

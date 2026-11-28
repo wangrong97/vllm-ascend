@@ -540,16 +540,12 @@ class _FakeWorker:
     def __init__(self, free=True):
         self.free = free
         self.windows = []
-        self.steps = []
 
     def window_free(self, buffer_id):
         return self.free
 
     def submit_window(self, window, event, buffer_id):
         self.windows.append((buffer_id, window))
-
-    def submit_step(self, tensor, event):
-        self.steps.append(tensor)
 
     def close(self):
         pass
@@ -577,9 +573,9 @@ class TestDriverRingFlush:
         window_pair = tuple(
             torch.zeros(heat, num_layers, 4, dtype=torch.int64) for _ in range(2)
         )
-        runtime = types.SimpleNamespace(controller=controller, stacked_local_loads=lambda: None)
+        runtime = types.SimpleNamespace(controller=controller)
         driver = MpEplbDriver(
-            runtime, 2, 0, flush_mode="ring", counters=counters, window_pair=window_pair
+            runtime, 2, 0, counters=counters, window_pair=window_pair
         )
         worker = _FakeWorker()
         driver._worker = worker
