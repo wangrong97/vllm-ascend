@@ -238,6 +238,28 @@ for h in $HEATS; do
   run_group exp2 "h$h" dyn "$EXP2_BATCH" "$HOPTS"
 done
 
+# ---- 补救轮: 瞬态失败的组再给一次机会(.done 跳过, .failed 重试) ----
+for round in 1 2; do
+  remaining=$(find "$OUT/exp1" "$OUT/exp2" -name .failed 2>/dev/null | wc -l)
+  (( remaining == 0 )) && break
+  log "补救轮$round: ${remaining} 个失败组重试"
+  for b in $BATCHES; do
+    run_group exp1 "b$b" off "$b" ""
+    run_group exp1 "b$b" dyn "$b" "$SWAP_OPTS"
+  done
+  for h in $HEATS; do
+    HOPTS=$(echo "$SWAP_OPTS" | sed "s/}/,\"heat_steps\":$h}/")
+    run_group exp2 "h$h" off "$EXP2_BATCH" ""
+    run_group exp2 "h$h" dyn "$EXP2_BATCH" "$HOPTS"
+  done
+done
+
 # ---- 汇总 + 绘图 ----
 python3 "$REPO/tools/eplb/eval/night1128/plot_night_mod.py" --out "$OUT" >> "$OUT/supervisor.log" 2>&1 || log "绘图失败(可晨间手动重跑)"
+remaining=$(find "$OUT/exp1" "$OUT/exp2" -name .failed 2>/dev/null | wc -l)
+if (( remaining > 0 )); then
+  log "全部完成(含 ${remaining} 个未修复失败组, 详见各 .failed 目录)"
+  exit 1
+fi
 log "全部完成"
+exit 0
