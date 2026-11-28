@@ -139,10 +139,10 @@ step0_trial() {
     [[ "$P$D$PR" == "111" ]] && { ok=1; break; }; sleep 20
   done
   if [[ "$ok" != "1" ]]; then log "步骤0 起服失败, 沿用 GSM8K"; echo "$DATASET" > "$OUT/.dataset_decided"; return 0; fi
-  python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
+  timeout 900 python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
     --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
     --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency 32 \
-    --num-prompts 400 --out "$tdir" --tag trial > /dev/null 2>&1
+    --num-prompts 400 --out "$tdir" --tag trial > /dev/null 2>&1 || log "步骤0 试跑超时/失败"
   sleep 5
   local ratio planned applied
   planned=$(grep -ac "planned.*moves=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
@@ -211,11 +211,11 @@ phase_replica() {
     python3 "$REPO/tools/eplb/collect/verify_conv.py" 1 > "$rdir/verify_pre.log" 2>&1
     grep -aq "FINAL: 8/8 correct" "$rdir/verify_pre.log" || { log "尝试$attempt 迁移前对话即错(非冗余问题, 留样)"; clean_npu; continue; }
     # 2) 压测驱动周期 → fill 搬运 + 分流
-    python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
+    timeout 1800 python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
       --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
       --dataset /mnt/share/w00608002/work/benchmark/ais_bench/datasets/gsm8k/test.jsonl \
       --input-tokens 0 --max-tokens "$OUT_TOK" --concurrency 32 \
-      --num-prompts 300 --out "$rdir" --tag drive > "$rdir/drive.log" 2>&1
+      --num-prompts 300 --out "$rdir" --tag drive > "$rdir/drive.log" 2>&1 || log "尝试$attempt drive 压测超时/失败(rc=$?)"
     sleep 5
     grep -a "\[mp-eplb\]" "$rdir/pd.log" > "$rdir/mp_eplb_cycles.log" 2>/dev/null || true
     local fills rotation
