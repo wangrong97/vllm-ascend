@@ -171,6 +171,57 @@ PY
 }
 
 
+# ---- 阶段R(最优先): 冗余专家搬运 bring-up, 直到对话正确+fill+分流真实生效 ----
+phase_replica() {
+  [[ -f "$OUT/.replica_success" ]] && { log "阶段R已通过"; return 0; }
+  local ROPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+  for attempt in 1 2 3 4; do
+    local rdir="$OUT/replica/attempt$attempt"
+    mkdir -p "$rdir"
+    log "阶段R 尝试$attempt/4: 冗余搬运(对话正确+fill+分流)"
+    clean_npu; sleep 5; wait_hbm
+    ( cd "$REPO" && env MODEL_P="$MODEL" MODEL_D="$MODEL" EPLB_MODE=dynamic EPLB_OPTIONS="$ROPTS" \
+        nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy > "$rdir/pd.log" 2>&1 & )
+    local ok=0
+    for i in $(seq 1 40); do
+      local P D PR
+      P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+      D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+      PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+      [[ "$P$D$PR" == "111" ]] && { ok=1; break; }; sleep 20
+    done
+    if [[ "$ok" != "1" ]]; then log "尝试$attempt 起服失败(留样)"; clean_npu; continue; fi
+    # 1) 迁移前对话正确
+    python3 "$REPO/tools/eplb/collect/verify_conv.py" 1 > "$rdir/verify_pre.log" 2>&1
+    grep -aq "FINAL: 8/8 correct" "$rdir/verify_pre.log" || { log "尝试$attempt 迁移前对话即错(非冗余问题, 留样)"; clean_npu; continue; }
+    # 2) 压测驱动周期 → fill 搬运 + 分流
+    python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
+      --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
+      --dataset /mnt/share/w00608002/work/benchmark/ais_bench/datasets/gsm8k/test.jsonl \
+      --input-tokens 0 --max-tokens "$OUT_TOK" --concurrency 32 \
+      --num-prompts 300 --out "$rdir" --tag drive > "$rdir/drive.log" 2>&1
+    sleep 5
+    grep -a "\[mp-eplb\]" "$rdir/pd.log" > "$rdir/mp_eplb_cycles.log" 2>/dev/null || true
+    local fills rotation
+    fills=$(grep -acE "migrate: layer=.*applied=[1-9]" "$rdir/pd.log" 2>/dev/null || echo 0)
+    rotation=$(grep -ac "replica rotation active" "$rdir/pd.log" 2>/dev/null || echo 0)
+    log "尝试$attempt: fill搬运=${fills}条 分流激活=${rotation}条"
+    # 3) 迁移活跃期对话正确(serve 仍在)
+    python3 "$REPO/tools/eplb/collect/verify_conv.py" 1 > "$rdir/verify_post.log" 2>&1
+    local post_ok=0; grep -aq "FINAL: 8/8 correct" "$rdir/verify_post.log" && post_ok=1
+    log "尝试$attempt: 迁移后对话=${post_ok}/1"
+    clean_npu
+    if [[ "${fills:-0}" -ge 1 && "${rotation:-0}" -ge 1 && "$post_ok" == "1" ]]; then
+      touch "$OUT/.replica_success"; log "阶段R ✓ 尝试$attempt 全部门禁通过(fill+分流+对话正确)"
+      return 0
+    fi
+    log "尝试$attempt 未全过, 归档续试"
+  done
+  log "阶段R 4试未全过(现场在 $OUT/replica/), 转入既定实验"
+}
+
+phase_replica
+
 # ---- 步骤0: 试跑 + 数据集决策(真实失衡? 虚拟数据集?) ----
 step0_trial
 

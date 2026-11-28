@@ -352,6 +352,7 @@ class MpEplbDriver:
         # distribution without needing a dynamic per-row lookup.
         remap.zero_()
         ep_rank = self.ep_rank
+        multi_slot = {e: v for e, v in slots_by_expert.items() if len(v) > 1}
         for expert, physicals in slots_by_expert.items():
             if len(physicals) == 1:
                 remap[expert] = physicals[0]
@@ -359,6 +360,16 @@ class MpEplbDriver:
                 # Rank-aware rotation: rank r gets physicals[(r + expert) % len]
                 physicals.sort()
                 remap[expert] = physicals[(ep_rank + expert) % len(physicals)]
+        if multi_slot:
+            # Token-split observability: these experts now receive traffic on
+            # MORE than one physical slot (replica rotation) — the night gate
+            # greps this line to confirm 分流 is genuinely active.
+            logger.warning(
+                "[mp-eplb] replica rotation active: %d expert(s) split across "
+                "multiple slots, e.g. %s",
+                len(multi_slot),
+                {e: v for e, v in sorted(multi_slot.items())[:4]},
+            )
 
     def _drain_device_commits(self) -> None:
         executor = self.runtime.controller.executor
