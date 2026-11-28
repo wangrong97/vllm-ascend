@@ -61,10 +61,33 @@ def check_quantization_validity(runner):
         flags = validity.cpu().tolist()
         failed = [i for i, ok in enumerate(flags) if not ok]
         from vllm.logger import logger
+        import traceback
 
+        state = []
+        for attr in (
+            "num_tokens",
+            "num_scheduled_tokens",
+            "input_batch.num_tokens",
+            "input_batch.num_reqs",
+            "is_driver_worker",
+        ):
+            obj = runner
+            for part in attr.split("."):
+                obj = getattr(obj, part, None)
+                if obj is None:
+                    break
+            if obj is not None and not callable(obj):
+                state.append(f"{attr}={obj}")
         logger.warning(
-            "[gs32-validity] %d/%d expert layers failed: %s",
-            len(failed), len(flags), failed[:20],
+            "[gs32-validity] %d/%d expert layers failed: %s | runner: %s | stack: %s",
+            len(failed),
+            len(flags),
+            failed[:20],
+            "; ".join(state) if state else "n/a",
+            " <- ".join(
+                f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
+                for f in traceback.extract_stack()[-10:-1]
+            ),
         )
         raise RuntimeError("Quantized expert forward failed validity checks.")
 
@@ -173,6 +196,10 @@ class GS32ExpertWeights:
         self.full_ffn_limit = bank["swiglu_limit"]
         self.full_ffn_expert_ids = torch.tensor(bank["expert_ids"], dtype=torch.int64, device=self.device)
         self.full_ffn_logical_slots = torch.full((self.num_experts,), -1, dtype=torch.int64, device=self.device)
+        # Spare-slot bookkeeping (79450ab65 restored): spare positions come
+        # from the bank builder; expert_ids there already carry the safe
+        # placeholder (first live expert), so routing metadata stays valid.
+        self.full_ffn_spare_indices = frozenset(bank.get("spare_indices", frozenset()))
         if self.expert_slots:
             self.full_ffn_logical_slots[self.full_ffn_expert_ids] = torch.arange(
                 len(self.expert_slots), device=self.device

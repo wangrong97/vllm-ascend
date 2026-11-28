@@ -90,9 +90,13 @@ def validate_full_ffn_geometry(gate_spec, down_spec):
 def validate_full_ffn_spec(layer_spec):
     validate_full_ffn_geometry(layer_spec.specs["gate_up"], layer_spec.specs["down"])
     experts = tuple(layer_spec.expert_ids)
-    if experts != tuple(sorted(set(experts))):
+    live = tuple(e for e in experts if e >= 0)
+    if live != tuple(sorted(set(live))):
         raise ValueError("Complete FFN resident expert ids must be unique and sorted.")
-    for expert in experts:
+    spare_count = len(experts) - len(live)
+    if spare_count > 0 and spare_count != len(experts) - len(set(live)):
+        raise ValueError("Spare slots must all carry the -1 sentinel.")
+    for expert in live:
         pair = tuple(layer_spec.quant_types[kind][expert] for kind in ("gate_up", "down"))
         if pair not in (("vq2", "vq2"), ("vq2", "mxfp4"), ("mxfp4", "mxfp4")):
             raise ValueError(f"Complete FFN does not support expert {expert} precision pair {pair}.")
@@ -111,7 +115,16 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
     experts = tuple(layer_spec.expert_ids)
 
     device = layer.vq2a8_anchor.device
-    bank = {"expert_ids": experts, "fields": {}}
+    # Spare-slot support (79450ab65 approach, restored for replica mode):
+    # spare slots (-1 sentinel) are packed as byte-level COPIES of the first
+    # live expert (safe placeholder for the kernel's routing metadata) and
+    # their positions are exported as full_ffn_spare_indices. This keeps
+    # expert_ids sorted/valid for prepare_identity_metadata while allowing
+    # fill/evict moves to rewrite spare slots with real hot-expert bytes.
+    spare_indices = frozenset(i for i, e in enumerate(experts) if e < 0)
+    live_ids = [e for e in experts if e >= 0]
+    routed_ids = tuple(e if e >= 0 else (live_ids[0] if live_ids else 0) for e in experts)
+    bank = {"expert_ids": routed_ids, "spare_indices": spare_indices, "fields": {}}
     for kind, prefix, native_name in (("gate_up", "w13", "gate"), ("down", "w2", "down")):
         spec = layer_spec.specs[kind]
         rows, columns = spec.rows, spec.columns
@@ -128,9 +141,19 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
         table = torch.empty(len(experts) * table_bytes, dtype=torch.uint8, device=device)
         row_scale = torch.full((len(experts), rows), FP32_ONE_BITS, dtype=torch.int64, device=device)
         flags = tuple(quant_types[expert] == "mxfp4" for expert in experts)
+        first_live_slot = next((i for i, e in enumerate(experts) if e >= 0), 0)
         for slot, expert in enumerate(experts):
-            quant_type = quant_types[expert]
-            source_slot = typed_slots[quant_type][expert]
+            if expert < 0:
+                # Spare slot: pack a byte-identical copy of the first live
+                # expert (placeholder that the kernel treats as a normal
+                # count-0 group when no tokens are routed to it).
+                expert = live_ids[0] if live_ids else 0
+                source_slot = first_live_slot
+                quant_type = quant_types[expert]
+                packed = getattr(layer, f"{prefix}_packed_zn")[source_slot] if quant_type == "vq2" else None
+            else:
+                quant_type = quant_types[expert]
+                source_slot = typed_slots[quant_type][expert]
             if quant_type == "vq2":
                 packed = getattr(layer, f"{prefix}_packed_zn")[source_slot]
                 source_table = getattr(layer, f"{prefix}_pair_lut")[source_slot]

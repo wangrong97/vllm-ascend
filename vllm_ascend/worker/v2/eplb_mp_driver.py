@@ -56,8 +56,11 @@ def scatter_local_to_global_cpu(
         width = local_cpu.shape[-1]
         global_cpu[..., start : start + width].copy_(local_cpu)
     else:
+        # Use index_add_ (not index_copy_) so that when a logical expert has
+        # MULTIPLE replica slots, their row counts sum to the total load for
+        # that expert (replica mode: R>0).
         columns = torch.as_tensor(scatter_index, dtype=torch.long)
-        global_cpu.index_copy_(2, columns, local_cpu)
+        global_cpu.index_add_(2, columns, local_cpu)
 
 
 def scatter_local_to_global(global_window: torch.Tensor, local_window: torch.Tensor, start: int) -> None:
@@ -335,24 +338,39 @@ class MpEplbDriver:
 
     def _rebuild_routing_remap(self) -> None:
         """Refresh log2phy (logical -> physical rank*local+slot) from the live
-        placement mirror; the identity regions need no rewrite, so only moved
-        experts produce changed values. Device value update: graph-stable."""
+        placement mirror. In replica mode (R>0) a logical expert may occupy
+        MULTIPLE slots across ranks — the remap then becomes a rank-aware
+        rotation table (DeepInfer formula: (row + rank + expert) % count)
+        so token traffic distributes among replicas. Device value update:
+        graph-stable.
+
+        Switch semantics: R_vq2=0 and R_mx4=0 -> swap-only bijection
+        (identity until moved); R>0 -> replica rotation table.
+        """
         remap = getattr(self, "_routing_remap", None)
         if remap is None:
             return
         controller = self.runtime.controller
         local_n = controller.num_experts // self.ep_size
-        updates = []
+        # Collect all (expert, physical_slot) pairs, grouping replicas
+        slots_by_expert: dict[int, list[int]] = {}
         for rank, table in controller.placement.items():
             for slot, expert in enumerate(table.residents()):
                 if expert is not None:
-                    updates.append((expert, rank * local_n + slot))
-        if updates:
-            logical = torch.tensor([e for e, _ in updates], dtype=torch.int64,
-                                   device=remap.device)
-            physical = torch.tensor([p for _, p in updates], dtype=torch.int64,
-                                    device=remap.device)
-            remap[logical] = physical
+                    slots_by_expert.setdefault(expert, []).append(rank * local_n + slot)
+        # Single-replica experts: bijection (same as before)
+        # Multi-replica experts: rotation table — each ep_rank gets a
+        # different physical slot from the replica set, ensuring token
+        # distribution without needing a dynamic per-row lookup.
+        remap.zero_()
+        ep_rank = self.ep_rank
+        for expert, physicals in slots_by_expert.items():
+            if len(physicals) == 1:
+                remap[expert] = physicals[0]
+            else:
+                # Rank-aware rotation: rank r gets physicals[(r + expert) % len]
+                physicals.sort()
+                remap[expert] = physicals[(ep_rank + expert) % len(physicals)]
 
     def _drain_device_commits(self) -> None:
         executor = self.runtime.controller.executor

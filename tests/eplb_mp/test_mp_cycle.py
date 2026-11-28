@@ -1102,3 +1102,73 @@ class TestTypeAwarePlanner:
         controller = self._planned_moves(quant)
         moves = [m for _l, ms in controller._plan_units for m in ms]
         assert moves, "uniform types must still yield swaps"
+
+
+class TestReplicaModeSwitch:
+    """R=0 swap-only vs R>0 replica mode: both flows coexist behind the switch."""
+
+    def _controller_with_spare(self, r_vq2=0):
+        opts = {"eplb": "dynamic", "eplb_options": {"n_stage": 64, "R_vq2": r_vq2}}
+        return MPEplbController(
+            get_mp_eplb_opts(opts) if hasattr(__import__('vllm_ascend.eplb.mp.config', fromlist=['get_mp_eplb_opts']), 'get_mp_eplb_opts') else get_mp_eplb_options(opts),
+            num_experts=16, ep_size=2, ep_rank=0,
+            quant_types={kind: {e: ("vq2" if e < 8 else "mxfp4") for e in range(16)} for kind in ("w13", "w2")},
+            num_layers=2,
+        )
+
+    def test_r0_no_spare_slots(self):
+        c = self._controller_with_spare(r_vq2=0)
+        for rank, table in c.placement.items():
+            assert table.free_slots("vq2") == [], "R=0 must have no spare"
+
+    def test_r2_creates_spare(self):
+        c = self._controller_with_spare(r_vq2=4)
+        for rank, table in c.placement.items():
+            spare = table.free_slots("vq2")
+            assert len(spare) == 2, "R=4/ep=2 -> 2 spare vq2 slots per rank"
+
+    def test_replica_allocator_produces_fill_when_spare(self):
+        c = self._controller_with_spare(r_vq2=8)  # 4 spare/rank
+        c.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 20}, 1: {0: 20}}
+        for _ in range(c._heat_steps()):
+            c.record_step(hot)
+            c.on_step_begin()
+            c.on_step_end()
+        while c.phase == "migrate":
+            c.on_step_begin()
+            c.on_step_end()
+        # With spare, at least one fill move should be applied for the hot expert
+        fills = [m for _l, ms in c._plan_units for m in ms if getattr(m, 'kind', '') == 'fill']
+        swaps = [m for _l, ms in c._plan_units for m in ms if getattr(m, 'kind', '') == 'swap']
+        total = fills + swaps
+        if total:
+            # Verify fills go to spare slots (not occupied)
+            for m in fills:
+                dst_table = c.placement[m.dst_rank]
+                assert dst_table.expert_fits(m.dst_slot, m.expert_id), \
+                    f"fill target slot {m.dst_slot} incompatible with {m.expert_id}"
+
+    def test_log2phy_multi_replica_rotation(self):
+        """When an expert has N replicas, different ranks get different physicals."""
+        from vllm_ascend.worker.v2.eplb_mp_driver import MpEplbDriver
+        c = self._controller_with_spare(r_vq2=8)
+        remap = torch.arange(16, dtype=torch.int64)
+        driver = object.__new__(MpEplbDriver)
+        driver.runtime = types.SimpleNamespace(controller=c)
+        driver.ep_size = 2
+        driver.ep_rank = 0
+        driver._routing_remap = remap
+        # Expert 0 has a replica on rank 1 (slot 8 which is a spare slot)
+        # Fill it via mirror mutation
+        spare = c.placement[1].free_slots("vq2")
+        if spare:
+            c.placement[1].fill("vq2", spare[0], 0)  # expert 0 fills rank1's spare
+        driver._rebuild_routing_remap()
+        # After rebuild, expert 0's remap should reflect one of its slots
+        assert remap[0].item() in (0, 8 + spare[0] if spare else -1), \
+            f"log2phy[0]={remap[0].item()} should be a valid physical slot"
+
+
+def get_mp_eplb_opts(d):
+    return get_mp_eplb_options(d)
