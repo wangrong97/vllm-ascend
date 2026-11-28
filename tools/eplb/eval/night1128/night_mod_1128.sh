@@ -22,6 +22,7 @@ EXP2_BATCH=${EXP2_BATCH:-32}
 IN_TOK=${IN_TOK:-128}
 OUT_TOK=${OUT_TOK:-256}
 N_PROMPTS=${N_PROMPTS:-1319}
+DATASET=${DATASET:-/mnt/share/w00608002/work/benchmark/ais_bench/datasets/gsm8k/test.jsonl}
 mkdir -p "$OUT"
 echo $$ > "$OUT/.supervisor_pid"
 log() { echo "[night][$(date '+%F %T')] $*" | tee -a "$OUT/supervisor.log"; }
@@ -52,6 +53,7 @@ wait_hbm() {  # 等 8 卡回基线(≤6.5GB)
 run_press() {  # $1 dir $2 tag $3 concurrency
   python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
     --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
+    --dataset "$DATASET" \
     --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency "$3" \
     --num-prompts "$N_PROMPTS" --out "$1" --tag "$2" >> "$1/press.log" 2>&1
 }
@@ -101,6 +103,73 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
 }
 
 SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+
+# ---- 步骤0: 试跑一组混精 eplb 专家交换, 看真实负载 ----
+#   rank 失衡 ≥1.05 → 有真实失衡(默认 tau_slow=5% 会触发搬运), 用 GSM8K 原集
+#   否则 → 经验法构造虚拟数据集(分块实测 rank 偏向 + 贪心组合逼近 1.9×,
+#          实测达成值如实记录; 达成 <1.15 则认为构造无效, 回退原集)
+step0_trial() {
+  local tdir="$OUT/trial"
+  [[ -f "$OUT/.dataset_decided" ]] && { DATASET=$(cat "$OUT/.dataset_decided"); log "步骤0已决策: DATASET=$DATASET"; return 0; }
+  mkdir -p "$tdir"
+  log "步骤0: 试跑 dyn(b32, GSM8K 400题) 观察真实负载"
+  clean_npu; sleep 5; wait_hbm
+  ( cd "$REPO" && env MODEL_P="$MODEL" MODEL_D="$MODEL" EPLB_MODE=dynamic EPLB_OPTIONS="$SWAP_OPTS" \
+      nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy > "$tdir/pd.log" 2>&1 & )
+  local ok=0
+  for i in $(seq 1 40); do
+    local P D PR
+    P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    [[ "$P$D$PR" == "111" ]] && { ok=1; break; }; sleep 20
+  done
+  if [[ "$ok" != "1" ]]; then log "步骤0 起服失败, 沿用 GSM8K"; echo "$DATASET" > "$OUT/.dataset_decided"; return 0; fi
+  python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
+    --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
+    --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency 32 \
+    --num-prompts 400 --out "$tdir" --tag trial > /dev/null 2>&1
+  sleep 5
+  local ratio
+  ratio=$(python3 - "$tdir/pd.log" <<'PY'
+import re, sys
+loads = None
+for line in open(sys.argv[1], errors="replace"):
+    if "planned" not in line or "rank_loads" not in line: continue
+    m = re.search(r"rank_loads=\[([0-9,\s']+)\]", line)
+    if m:
+        v = [int(x.strip("' ")) for x in m.group(1).split(",")]
+        loads = v  # 取最后一个周期
+print(f"{max(loads)/max(1,min(loads)):.3f}" if loads else "0")
+PY
+)
+  log "步骤0 实测 rank 失衡 = $ratio"
+  local decided=0
+  if python3 -c "exit(0 if float('$ratio' or 0) >= 1.05 else 1)" 2>/dev/null; then
+    log "存在真实失衡(≥1.05), 保留 GSM8K 原集"
+    decided=1
+  else
+    log "无明显失衡, 启动虚拟数据集构造(目标 1.9×, 经验法)"
+    python3 "$REPO/tools/eplb/eval/night1128/skewed_dataset_builder.py" \
+      --pd-log "$tdir/pd.log" --tokenizer "$MODEL" \
+      --target-ratio 1.9 --out "$OUT/virtual" >> "$OUT/supervisor.log" 2>&1 || true
+    local achieved
+    achieved=$(grep -o "achieved=[0-9.]*" "$OUT/virtual/achieved_ratio.txt" 2>/dev/null | cut -d= -f2)
+    log "虚拟数据集达成失衡 = ${achieved:-无}"
+    if python3 -c "exit(0 if float('${achieved:-0}') >= 1.15 else 1)" 2>/dev/null; then
+      DATASET="$OUT/virtual/virtual_dataset.jsonl"
+      echo "$DATASET" > "$OUT/.dataset_decided"
+      log "采用虚拟数据集: $DATASET (off/dyn 全部同集, 保证配对)"
+      decided=1
+    fi
+  fi
+  (( decided )) || { echo "$DATASET" > "$OUT/.dataset_decided"; log "构造无效(达成<1.15), 回退 GSM8K"; }
+  clean_npu
+}
+
+
+# ---- 步骤0: 试跑 + 数据集决策(真实失衡? 虚拟数据集?) ----
+step0_trial
 
 # ---- 实验1: 并发扫描 ----
 for b in $BATCHES; do
