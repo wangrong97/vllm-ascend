@@ -335,13 +335,17 @@ class MpEplbDriver:
         if remap is None:
             return
         controller = self.runtime.controller
-        local_n = controller.num_experts // self.ep_size
+        # PHYSICAL id space is capacity-blocked (path B): rank r owns
+        # [r*capacity, (r+1)*capacity) where capacity = live + spare tail —
+        # this matches the dispatch kernel's active_expert_range arithmetic
+        # and avoids live/spare id collisions across ranks.
+        capacity = len(next(iter(controller.placement.values())).slot_types)
         # Collect all (expert, physical_slot) pairs, grouping replicas
         slots_by_expert: dict[int, list[int]] = {}
         for rank, table in controller.placement.items():
             for slot, expert in enumerate(table.residents()):
                 if expert is not None:
-                    slots_by_expert.setdefault(expert, []).append(rank * local_n + slot)
+                    slots_by_expert.setdefault(expert, []).append(rank * capacity + slot)
         # Single-replica experts: bijection (same as before)
         # Multi-replica experts: rotation table — each ep_rank gets a
         # different physical slot from the replica set, ensuring token
@@ -830,12 +834,22 @@ def create_mp_eplb_driver(model_runner):
     # identity-initialized device tensor per model; the driver refreshes
     # its values from the placement mirror after each drained cycle.
     device = next(iter(layers.values())).device
-    remap = torch.arange(local_n * ep_size, dtype=torch.int64, device=device)
+    # Initial live mapping in the CAPACITY-BLOCKED physical space (path B):
+    # logical e on rank r -> r*capacity + (e % live). With no spares
+    # (capacity == live) this is the identity arange, byte-identical to the
+    # pre-replica form; with spares, rank1's live ids shift past rank0's
+    # spare tail so tokens cannot land on a foreign block.
+    total_experts = runtime.controller.num_experts
+    live_n = total_experts // ep_size
+    remap = torch.empty(local_n * ep_size, dtype=torch.int64, device=device)
+    for logical in range(total_experts):
+        remap[logical] = (logical // live_n) * local_n + (logical % live_n)
     for module in routed_modules:
         module.log2phy = remap
     driver._routing_remap = remap
     logger.warning(
         "[mp-eplb] routing remap armed: log2phy attached to %d MoE module(s) "
-        "(identity until the first migrated cycle commits)", len(routed_modules),
+        "(capacity-blocked live mapping until the first migrated cycle commits)",
+        len(routed_modules),
     )
     return driver

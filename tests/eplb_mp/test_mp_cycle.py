@@ -1018,10 +1018,14 @@ class TestRoutingRemapRebuild:
         controller.placement[0].swap("vq2", 1, 3)   # slot1: 1 -> 3
         controller.placement[0].swap("vq2", 3, 1)   # slot3: 3 -> 1
         driver._rebuild_routing_remap()
-        assert remap[3].item() == 0 * 8 + 1   # expert 3 now at rank0 slot1
-        assert remap[1].item() == 0 * 8 + 3   # expert 1 now at rank0 slot3
-        assert remap[0].item() == 0           # untouched stays identity
-        assert remap[9].item() == 9           # foreign-rank expert untouched
+        # Capacity-blocked physical ids (path B): rank r stride = live + spare
+        # tail slots, matching the dispatch kernel's active_expert_range.
+        capacity = len(controller.placement[0].slot_types)
+        assert capacity >= 8
+        assert remap[3].item() == 0 * capacity + 1   # expert 3 now at rank0 slot1
+        assert remap[1].item() == 0 * capacity + 3   # expert 1 now at rank0 slot3
+        assert remap[0].item() == 0                  # untouched stays put
+        assert remap[9].item() == 1 * capacity + 1   # foreign-rank: rank1 stride
 
 
 class TestCpuControlPlaneScatter:
