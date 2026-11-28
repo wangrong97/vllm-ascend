@@ -49,7 +49,7 @@ def plot_exp(root, exp, points, xlabel, prefix):
 
     for metric, ylab, fname in (
         ("tpot", "TPOT avg (ms)", f"{prefix}_tpot.png"),
-        ("thru", "输出吞吐 (tok/s)", f"{prefix}_thru.png"),
+        ("thru", "Output Throughput (tok/s)", f"{prefix}_thru.png"),
     ):
         fig, ax = plt.subplots(figsize=(8, 4.5))
         for mode, color in (("off", "#4C72B0"), ("dyn", "#DD8452"), ("rep", "#55A868")):
@@ -63,7 +63,7 @@ def plot_exp(root, exp, points, xlabel, prefix):
         ax.set_ylabel(ylab)
         ax.grid(alpha=0.3)
         ax.legend()
-        ax.set_title(f"{exp} {ylab}  (输入自然/输出自然EOS≤512, 全量1319题, PD8, 2 reps 均值±range)")
+        ax.set_title(f"{exp} {ylab}  (natural-length GSM8K full 1319, PD8, 2-rep avg +/- range)")
         fig.tight_layout()
         fig.savefig(os.path.join(root, fname), dpi=140)
         print(f"saved {fname}")
@@ -80,9 +80,9 @@ def main():
         {os.path.basename(d).rsplit("_", 1)[0] for d in glob.glob(os.path.join(args.out, "exp2", "*_off"))}
     )
     if b_points:
-        plot_exp(args.out, "exp1", b_points, "vllm 服务侧并发 (batch)", "exp1_batch")
+        plot_exp(args.out, "exp1", b_points, "vLLM server-side concurrency (batch)", "exp1_batch")
     if h_points:
-        plot_exp(args.out, "exp2", h_points, "规划周期 heat_steps (batch=32)", "exp2_heat")
+        plot_exp(args.out, "exp2", h_points, "Planning period heat_steps (batch=32)", "exp2_heat")
 
     lines = ["# night_mod_1128 结果汇总", ""]
     for exp, points in (("exp1", b_points), ("exp2", h_points)):
