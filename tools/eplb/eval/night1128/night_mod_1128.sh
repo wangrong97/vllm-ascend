@@ -125,6 +125,12 @@ REP_OPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_la
 step0_trial() {
   local tdir="$OUT/trial"
   [[ -f "$OUT/.dataset_decided" ]] && { DATASET=$(cat "$OUT/.dataset_decided"); log "步骤0已决策: DATASET=$DATASET"; return 0; }
+  # replica 功能已通过阶段R → 冗余搬运已真实生效, 无需构造虚拟数据集
+  if [[ -f "$OUT/.replica_success" ]]; then
+    log "步骤0: 阶段R replica 已生效, 跳过虚拟数据集构造, 沿用 GSM8K"
+    echo "$DATASET" > "$OUT/.dataset_decided"
+    return 0
+  fi
   mkdir -p "$tdir"
   log "步骤0: 试跑 dyn(b32, GSM8K 400题) 观察真实负载"
   clean_npu; sleep 5; wait_hbm
