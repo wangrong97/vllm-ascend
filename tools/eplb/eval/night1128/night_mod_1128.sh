@@ -20,8 +20,8 @@ BATCHES=${BATCHES:-"8 16 24 32 48 64"}
 HEATS=${HEATS:-"100 500 1000 1500 2000 2500 3000"}
 EXP2_BATCH=${EXP2_BATCH:-32}
 IN_TOK=${IN_TOK:-128}
-OUT_TOK=${OUT_TOK:-512}
-N_PROMPTS=${N_PROMPTS:-300}
+OUT_TOK=${OUT_TOK:-256}
+N_PROMPTS=${N_PROMPTS:-1319}
 mkdir -p "$OUT"
 echo $$ > "$OUT/.supervisor_pid"
 log() { echo "[night][$(date '+%F %T')] $*" | tee -a "$OUT/supervisor.log"; }

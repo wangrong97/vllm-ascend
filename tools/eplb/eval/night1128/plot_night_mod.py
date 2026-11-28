@@ -62,7 +62,7 @@ def plot_exp(root, exp, points, xlabel, fname):
         ax.legend()
     a1.set_title(f"{exp}: TPOT")
     a2.set_title(f"{exp}: throughput")
-    fig.suptitle("night_mod_1128  (输入128/输出512定长, GSM8K×300, PD8, 2 reps 均值±range)")
+    fig.suptitle("night_mod_1128  (输入128/输出256定长(全量1319题), GSM8K×300, PD8, 2 reps 均值±range)")
     fig.tight_layout()
     fig.savefig(os.path.join(root, fname), dpi=140)
     print(f"saved {fname}")

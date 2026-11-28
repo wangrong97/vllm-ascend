@@ -33,7 +33,7 @@ def parse_args():
     ap.add_argument("--model", default="dsv")
     ap.add_argument("--tokenizer", required=True, help="model dir with tokenizer.json")
     ap.add_argument("--dataset", default="/mnt/share/w00608002/work/benchmark/ais_bench/datasets/gsm8k/test.jsonl")
-    ap.add_argument("--num-prompts", type=int, default=300)
+    ap.add_argument("--num-prompts", type=int, default=1319)
     ap.add_argument("--input-tokens", type=int, default=128)
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--concurrency", type=int, default=8)
