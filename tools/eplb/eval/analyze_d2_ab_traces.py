@@ -82,9 +82,11 @@ def find_trace(root: str, rank: str) -> str | None:
 
 
 def scan(path: str):
-    """流式扫 trace_view.json, 产出 {stage: [count, total_us]} + 全量原始名统计 + 时间窗."""
+    """流式扫 trace_view.json, 产出阶段统计 + 原始名统计 + 每阶段流(tid)归属 + 时间窗."""
     stages: dict[str, list] = defaultdict(lambda: [0, 0.0])
     raw: dict[str, list] = defaultdict(lambda: [0, 0.0])
+    stage_tids: dict[str, dict] = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
+    streams: dict[int, list] = defaultdict(lambda: [0, 0.0])
     ts_min, ts_max = None, None
     tail = ""
     with open(path, "r", errors="replace") as f:
@@ -94,18 +96,23 @@ def scan(path: str):
                 break
             data = tail + buf
             for m in EVENT_RE.finditer(data):
-                name, _tid, ts, dur = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
+                name, tid, ts, dur = m.group(1), int(m.group(2)), float(m.group(3)), float(m.group(4))
                 ts_min = ts if ts_min is None else min(ts_min, ts)
                 ts_max = ts if ts_max is None else max(ts_max, ts)
                 key = name.replace("Dequeue@", "")
                 raw[key][0] += 1
                 raw[key][1] += dur
+                streams[tid][0] += 1
+                streams[tid][1] += dur
                 st = classify(name)
                 if st:
                     stages[st][0] += 1
                     stages[st][1] += dur
+                    t = stage_tids[st][tid]
+                    t[0] += 1
+                    t[1] += dur
             tail = data[-512:]  # 事件跨度 <512B, 跨块安全
-    return stages, raw, ts_min, ts_max
+    return stages, raw, stage_tids, streams, ts_min, ts_max
 
 
 def main() -> int:
@@ -121,7 +128,7 @@ def main() -> int:
             continue
         print(f"[{g}] 解析 {os.path.basename(trace)} ({os.path.getsize(trace)/1e6:.0f}MB)...",
               file=sys.stderr)
-        stages, raw, t0, t1 = scan(trace)
+        stages, raw, stage_tids, streams, t0, t1 = scan(trace)
         window_s = (t1 - t0) / 1e6 if t0 is not None else 0.0
         # 步长: 优先用客户端 TPOT(metrics.txt); 没有则按窗口显示
         tpot_ms = None
@@ -133,7 +140,8 @@ def main() -> int:
                     tpot_ms = float(m.group(0)) if m else None
                     break
         steps = int(window_s * 1000 / tpot_ms) if tpot_ms else 0
-        results[g] = dict(stages=stages, raw=raw, steps=steps, window=window_s)
+        results[g] = dict(stages=stages, raw=raw, stage_tids=stage_tids, streams=streams,
+                          steps=steps, window=window_s)
         print(f"\n==== {g} ====")
         print(f"窗口 {window_s:.1f}s"
               + (f", 步数≈{steps} (客户端TPOT {tpot_ms}ms), 每步设备μs 见末列" if steps else ""))
@@ -145,6 +153,19 @@ def main() -> int:
             if steps:
                 line += f"{tot/max(1,steps):>9.1f}"
             print(line)
+
+        # 流归属: decode 流 = 承载 moe_compute 的 tid; EPLB 阶段落在哪条流
+        decode_tids = {
+            tid for tid, _c in stage_tids.get("main:moe_compute", {}).items()
+        } | {tid for tid, _c in stage_tids.get("main:graph_copy", {}).items()}
+        eplb_total = sum(v[1] for st, m in stage_tids.items() if st.startswith("EPLB") for v in m.values())
+        eplb_on_decode = sum(v[1] for st, m in stage_tids.items() if st.startswith("EPLB")
+                             for tid, v in m.items() if tid in decode_tids)
+        print(f"\n流归属: decode 流={sorted(decode_tids)}; EPLB 阶段设备时间 "
+              f"{eplb_on_decode/1e3:.1f}ms/{eplb_total/1e3:.1f}ms 在 decode 流上"
+              f"({100*eplb_on_decode/max(1e-9,eplb_total):.1f}%, 其余在私有/迁移流=已掩盖)")
+        top_streams = sorted(streams.items(), key=lambda kv: -kv[1][1])[:5]
+        print("Top 流(按设备时间): " + ", ".join(f"tid{t}={d/1e3:.0f}ms/{c}次" for t, (c, d) in top_streams))
 
         if args.raw and not raw_printed:
             raw_printed = True

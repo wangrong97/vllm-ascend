@@ -15,6 +15,11 @@ N_TILE = 32
 K_TILE = 16
 SCALE_GROUP = 32
 FP32_ONE_BITS = 0x3F800000
+# Typed spare-slot sentinels for replica mode (R>0): -1 = vq2 spare,
+# -2 = mxfp4 spare. Appended after the live prefix (vq2 block first) in
+# BankSlotTable.create's tail order; see build_full_ffn_bank.
+VQ2_SPARE_SENTINEL = -1
+MXFP4_SPARE_SENTINEL = -2
 BITMAP_WORD_BITS = 32
 SWIGLU_CLIP_LIMIT = 10.0
 
@@ -115,58 +120,92 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
     experts = tuple(layer_spec.expert_ids)
 
     device = layer.vq2a8_anchor.device
-    # Spare-slot support (79450ab65 approach, restored for replica mode):
-    # spare slots (-1 sentinel) are packed as byte-level COPIES of the first
-    # live expert (safe placeholder for the kernel's routing metadata) and
-    # their positions are exported as full_ffn_spare_indices. This keeps
-    # expert_ids sorted/valid for prepare_identity_metadata while allowing
-    # fill/evict moves to rewrite spare slots with real hot-expert bytes.
+    # Spare-slot support (79450ab65 approach, restored for replica mode).
+    # TYPED sentinels: -1 = vq2 spare, -2 = mxfp4 spare (order: live prefix,
+    # then vq2 block, then mxfp4 block — MUST match BankSlotTable.create's
+    # spare tail layout, which is the planner's slot numbering). A spare is
+    # packed as a byte-level COPY of the first live expert OF THE SAME TYPE,
+    # so its packed width matches the future fill resident (the driver's
+    # byte-compat gate rejects mismatched installs regardless). routed_ids
+    # for spares carry the LAST live id (valid, non-decreasing — the
+    # metadata identity-route prefix stays sorted).
     spare_indices = frozenset(i for i, e in enumerate(experts) if e < 0)
     live_ids = [e for e in experts if e >= 0]
-    routed_ids = tuple(e if e >= 0 else (live_ids[0] if live_ids else 0) for e in experts)
+    last_live = live_ids[-1] if live_ids else 0
+    routed_ids = tuple(e if e >= 0 else last_live for e in experts)
+
+    def slot_type_of(expert, kind_types):
+        if expert == VQ2_SPARE_SENTINEL:
+            return "vq2"
+        if expert == MXFP4_SPARE_SENTINEL:
+            return "mxfp4"
+        return kind_types[expert]
+
     bank = {"expert_ids": routed_ids, "spare_indices": spare_indices, "fields": {}}
     for kind, prefix, native_name in (("gate_up", "w13", "gate"), ("down", "w2", "down")):
         spec = layer_spec.specs[kind]
         rows, columns = spec.rows, spec.columns
         quant_types = layer_spec.quant_types[kind]
         typed_slots = {
-            quant_type: {expert: slot for slot, expert in enumerate(e for e in experts if quant_types[e] == quant_type)}
+            quant_type: {expert: slot for slot, expert in enumerate(e for e in experts if e >= 0 and quant_types[e] == quant_type)}
             for quant_type in ("vq2", "mxfp4")
         }
         offsets = [0]
         for expert in experts:
-            offsets.append(offsets[-1] + rows * columns // (2 if quant_types[expert] == "mxfp4" else 4))
+            offsets.append(
+                offsets[-1]
+                + rows * columns // (2 if slot_type_of(expert, quant_types) == "mxfp4" else 4)
+            )
         table_bytes = rows * columns // SCALE_GROUP
         weight = torch.empty(offsets[-1], dtype=torch.uint8, device=device)
         table = torch.empty(len(experts) * table_bytes, dtype=torch.uint8, device=device)
         row_scale = torch.full((len(experts), rows), FP32_ONE_BITS, dtype=torch.int64, device=device)
-        flags = tuple(quant_types[expert] == "mxfp4" for expert in experts)
-        first_live_slot = next((i for i, e in enumerate(experts) if e >= 0), 0)
+        flags = tuple(slot_type_of(expert, quant_types) == "mxfp4" for expert in experts)
+        # Donor per type = first live expert of that type, as its TYPED
+        # parameter slot (the per-type loading arrays are NOT bank-indexed).
+        donor_param_slot = {
+            q: (
+                typed_slots[q][next(e for e in experts if e >= 0 and quant_types[e] == q)]
+                if any(e >= 0 and quant_types[e] == q for e in experts)
+                else None
+            )
+            for q in ("vq2", "mxfp4")
+        }
         for slot, expert in enumerate(experts):
             if expert < 0:
-                # Spare slot: pack a byte-identical copy of the first live
-                # expert (placeholder that the kernel treats as a normal
-                # count-0 group when no tokens are routed to it).
-                expert = live_ids[0] if live_ids else 0
-                source_slot = first_live_slot
-                quant_type = quant_types[expert]
-                packed = getattr(layer, f"{prefix}_packed_zn")[source_slot] if quant_type == "vq2" else None
+                # Typed spare: byte-copy the first live expert of the SAME
+                # type (kernel sees a normal count-0 group until a fill
+                # rewrites the slot with real hot-expert bytes). A rank with
+                # NO live expert of that type has no donor parameters — pack
+                # zero placeholders of the correct width (the byte-compat
+                # gate still validates the install type).
+                quant_type = slot_type_of(expert, quant_types)
+                source_slot = donor_param_slot[quant_type]
             else:
                 quant_type = quant_types[expert]
                 source_slot = typed_slots[quant_type][expert]
+            has_donor = source_slot is not None
             if quant_type == "vq2":
-                packed = getattr(layer, f"{prefix}_packed_zn")[source_slot]
-                source_table = getattr(layer, f"{prefix}_pair_lut")[source_slot]
-                if kind == "gate_up":
-                    packed = interleave_gate_up_blocks(packed)
-                    source_table = interleave_gate_up_blocks(source_table)
-                row_scale[slot].copy_(getattr(layer, f"{prefix}_row_scale_bits")[source_slot])
+                if has_donor:
+                    packed = getattr(layer, f"{prefix}_packed_zn")[source_slot]
+                    source_table = getattr(layer, f"{prefix}_pair_lut")[source_slot]
+                    if kind == "gate_up":
+                        packed = interleave_gate_up_blocks(packed)
+                        source_table = interleave_gate_up_blocks(source_table)
+                    row_scale[slot].copy_(getattr(layer, f"{prefix}_row_scale_bits")[source_slot])
+                else:
+                    packed = torch.zeros(rows * columns // 4, dtype=torch.uint8, device=device)
+                    source_table = torch.zeros(table_bytes, dtype=torch.uint8, device=device)
             else:
-                packed = pack_mxfp4_zn(getattr(layer, f"{prefix}_mxfp4_weight")[source_slot])
-                source_table = getattr(layer, f"{prefix}_mxfp4_scale")[source_slot]
-                if kind == "gate_up":
-                    packed = interleave_gate_up_blocks(packed)
-                    source_table = interleave_gate_up_blocks(source_table.reshape(rows // N_TILE, N_TILE, -1))
+                if has_donor:
+                    packed = pack_mxfp4_zn(getattr(layer, f"{prefix}_mxfp4_weight")[source_slot])
+                    source_table = getattr(layer, f"{prefix}_mxfp4_scale")[source_slot]
+                    if kind == "gate_up":
+                        packed = interleave_gate_up_blocks(packed)
+                        source_table = interleave_gate_up_blocks(source_table.reshape(rows // N_TILE, N_TILE, -1))
+                else:
+                    packed = torch.zeros(rows * columns // 2, dtype=torch.uint8, device=device)
+                    source_table = torch.zeros(table_bytes, dtype=torch.uint8, device=device)
             weight[offsets[slot] : offsets[slot + 1]].copy_(packed.reshape(-1))
             table[slot * table_bytes : (slot + 1) * table_bytes].copy_(source_table.reshape(-1))
         bank["fields"].update(

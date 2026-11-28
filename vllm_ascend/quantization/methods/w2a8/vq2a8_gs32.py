@@ -13,6 +13,32 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_expert
 from ..base import AscendMoEScheme, QuantType
 from ..registry import register_scheme
 from .vq2a8_gs32_ep import gs32_expert_placement
+
+
+def _mp_eplb_spare_slots(ep_size: int) -> tuple[int, int]:
+    """Per-rank typed spare budget for replica mode, from the driver's env.
+
+    Reads the SAME source the driver reads (MP_EPLB_MODE /
+    MP_EPLB_OPTIONS_JSON, set by the serve scripts only when EPLB is on):
+    R_vq2 / R_mx4 are GLOBAL per-type replica counts, divided by ep_size.
+    Returns (vq2_spares, mxfp4_spares) per rank; (0, 0) in off mode — the
+    bank build is then byte-identical to the pre-replica form.
+    """
+    import json
+    import os
+
+    if ep_size < 1 or not os.environ.get("MP_EPLB_MODE", "off").strip().lower() in (
+        "dynamic", "static",
+    ):
+        return (0, 0)
+    raw = os.environ.get("MP_EPLB_OPTIONS_JSON", "").strip() or "{}"
+    try:
+        options = json.loads(raw)
+    except ValueError:
+        return (0, 0)
+    r_vq2 = int(options.get("R_vq2", 0) or 0)
+    r_mx4 = int(options.get("R_mx4", 0) or 0)
+    return (r_vq2 // ep_size, r_mx4 // ep_size)
 from .vq2a8_gs32_format import (
     GS32_DTYPES,
     GS32_FIELDS,
@@ -162,9 +188,17 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
             }
             for kind in self.layer_spec.specs
         }
+        # Replica-mode spare tail (path B, 2026-11-28): when the MP-EPLB
+        # driver is armed (MP_EPLB_MODE set) with R>0 options, append TYPED
+        # spare sentinels to the bank layout so replica fills have real
+        # device slots. Sentinel order MUST match BankSlotTable.create:
+        # live prefix, then vq2 block, then mxfp4 block. Without the env
+        # (off mode) spares = 0 and the bank is byte-identical to before.
+        spare_vq2, spare_mx4 = _mp_eplb_spare_slots(placement.ep_size)
+        sentinels = (-1,) * spare_vq2 + (-2,) * spare_mx4
         local_spec = replace(
             self.layer_spec,
-            expert_ids=placement.local_ids,
+            expert_ids=placement.local_ids + sentinels,
             quant_types=local_types,
         )
         bank = build_full_ffn_bank(layer, local_spec, swiglu_limit=self.swiglu_limit)
@@ -173,6 +207,13 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         for name in ("gate_w4", "down_w4"):
             layer.register_buffer(f"vq2a8_full_ffn_{name}", bank[name], persistent=False)
         layer.vq2a8_full_ffn_bank = bank
+        if sentinels:
+            # Bank slot count now exceeds the live prefix: the group_list /
+            # moe_load / counter contract follows the BANK, and spare slots
+            # map to no logical expert (-1) until a fill installs one.
+            layer.vq2a8_num_experts = len(bank["expert_ids"])
+            layer.vq2a8_local_global_expert_ids = placement.global_ids + (-1,) * len(sentinels)
+            layer.vq2a8_spare_sentinels = sentinels
         # The complete-FFN bank owns all bytes after packing; release the source
         # Parameters to avoid retaining a second resident checkpoint copy.
         for name in self.parameter_experts:

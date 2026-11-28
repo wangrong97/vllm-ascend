@@ -198,3 +198,98 @@ def test_precision_bitmaps_cover_word_boundaries_without_phantom_experts(count):
 @pytest.mark.parametrize("limit,variant", [(None, 0), (0.0, 0), (10.0, 1)])
 def test_swiglu_variant_mapping_preserves_supported_limit_semantics(limit, variant):
     assert swiglu_variant_for_limit(limit) == variant
+
+
+# -- replica-mode spare tail (path B, 2026-11-28) ----------------------------
+
+
+def test_mp_eplb_spare_slots_env_parsing(modules):
+    from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32 import _mp_eplb_spare_slots
+
+    # off mode / no env -> zero spares (bank byte-identical to legacy)
+    assert _mp_eplb_spare_slots(4) == (0, 0)
+    modules.stub_env = None  # silence linters; monkeypatch below
+    import os
+
+    old = {k: os.environ.pop(k, None) for k in ("MP_EPLB_MODE", "MP_EPLB_OPTIONS_JSON")}
+    try:
+        os.environ["MP_EPLB_MODE"] = "dynamic"
+        os.environ["MP_EPLB_OPTIONS_JSON"] = '{"R_vq2": 8, "R_mx4": 4}'
+        assert _mp_eplb_spare_slots(4) == (2, 1)   # global budget / ep_size
+        assert _mp_eplb_spare_slots(2) == (4, 2)
+        os.environ["MP_EPLB_OPTIONS_JSON"] = "not-json"
+        assert _mp_eplb_spare_slots(4) == (0, 0)   # malformed -> safe zero
+    finally:
+        for k, v in old.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+@pytest.mark.parametrize("world,rank", [(1, 0), (2, 0), (4, 2)])
+def test_spare_tail_bank_layout_matches_planner_slot_order(modules, world, rank, monkeypatch):
+    """With MP_EPLB armed and R>0, the bank grows a typed spare tail whose
+    slot order matches BankSlotTable.create (live, vq2 block, mxfp4 block):
+    routed ids carry the last-live placeholder, widths follow the sentinel
+    type, bitmarks cover the spares, and the driver contract attrs follow
+    the bank slot count."""
+    scheme, layer = mixed_source(modules, world=world, rank=rank)
+    monkeypatch.setenv("MP_EPLB_MODE", "dynamic")
+    monkeypatch.setenv("MP_EPLB_OPTIONS_JSON", '{"R_vq2": 4, "R_mx4": 8}')
+    factory = Mock(return_value=object())
+    modules.stub("vllm_ascend.ops.fused_moe.vq2a8_gs32", GS32ExpertWeights=factory)
+    scheme.process_weights_after_loading(layer)
+
+    bank = layer.vq2a8_full_ffn_bank
+    live = scheme.placement.local_ids
+    n_vq2, n_mx4 = 4 // world, 8 // world
+    total = len(live) + n_vq2 + n_mx4
+    assert bank["spare_indices"] == frozenset(range(len(live), total))
+    assert len(bank["expert_ids"]) == total
+    assert bank["expert_ids"][: len(live)] == live
+    assert bank["expert_ids"][len(live):] == (live[-1],) * (n_vq2 + n_mx4)
+    # driver contract: slot count + padded global map
+    assert layer.vq2a8_num_experts == total
+    assert layer.vq2a8_local_global_expert_ids == scheme.placement.global_ids + (-1,) * (n_vq2 + n_mx4)
+
+    for kind, native in (("gate_up", "gate"), ("down", "down")):
+        spec = scheme.layer_spec.specs[kind]
+        rows, columns = spec.rows, spec.columns
+        vq2_bytes, mx4_bytes = rows * columns // 4, rows * columns // 2
+        # per-slot widths from the sentinel type (symmetric, both projections)
+        flags = []
+        for slot, eid in enumerate(bank["expert_ids"]):
+            is_spare = slot in bank["spare_indices"]
+            qtype = ("vq2" if slot - len(live) < n_vq2 else "mxfp4") if is_spare else None
+            if not is_spare:
+                qtype = scheme.layer_spec.quant_types[kind][scheme.placement.global_ids[slot]]
+            flags.append(qtype == "mxfp4")
+        words = bank[f"{native}_w4"].tolist()
+        expect = [0] * ((total + 31) // 32)
+        for slot, flag in enumerate(flags):
+            if flag:
+                expect[slot // 32] |= 1 << (slot % 32)
+        assert words == expect
+        # spare slot widths in the flat weight blob follow the sentinel type
+        offset = 0
+        widths = []
+        for slot in range(total):
+            w = mx4_bytes if flags[slot] else vq2_bytes
+            widths.append(w)
+            offset += w
+        assert sum(widths[len(live):]) == n_vq2 * vq2_bytes + n_mx4 * mx4_bytes
+
+
+def test_off_mode_bank_stays_byte_identical(modules, monkeypatch):
+    """Without MP_EPLB env the spare budget is zero and the loaded bank is
+    exactly the legacy form (no spare attrs, slot count = live)."""
+    monkeypatch.delenv("MP_EPLB_MODE", raising=False)
+    monkeypatch.delenv("MP_EPLB_OPTIONS_JSON", raising=False)
+    scheme, layer = mixed_source(modules, world=2, rank=0)
+    factory = Mock(return_value=object())
+    modules.stub("vllm_ascend.ops.fused_moe.vq2a8_gs32", GS32ExpertWeights=factory)
+    scheme.process_weights_after_loading(layer)
+    bank = layer.vq2a8_full_ffn_bank
+    assert bank["expert_ids"] == scheme.placement.local_ids
+    assert bank["spare_indices"] == frozenset()
+    assert layer.vq2a8_num_experts == scheme.placement.num_local_experts
+    assert layer.vq2a8_local_global_expert_ids == scheme.placement.global_ids

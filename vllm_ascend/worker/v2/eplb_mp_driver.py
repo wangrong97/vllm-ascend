@@ -792,15 +792,23 @@ def create_mp_eplb_driver(model_runner):
         "use throwaway traffic until they land."
     )
     if any(v > 0 for v in options.replica_slots.values()):
-        logger.warning(
-            "[mp-eplb] replica slots requested (R>0) but the op2 packed bank "
-            "has NO spare tail capacity (§11 #3): every fill move will be "
-            "SKIPPED at the byte-compat gate — effective behavior is "
-            "swap-only until spare-capable banks land (8-card replica "
-            "capture 2026-11-28: fills targeted slot %d on a %d-slot bank, "
-            "IndexError wedged the controller in PHASE_MIGRATE).",
-            local_n, local_n,
-        )
+        bank_slots = first.num_experts
+        spare_on_device = bool(getattr(first, "full_ffn_spare_indices", None))
+        if spare_on_device:
+            logger.warning(
+                "[mp-eplb] replica mode: bank carries %d spare tail slot(s) "
+                "(total %d slots) — fill/evict moves may install; first "
+                "real-machine validation (path B, 2026-11-28).",
+                len(first.full_ffn_spare_indices), bank_slots,
+            )
+        else:
+            logger.warning(
+                "[mp-eplb] replica slots requested (R>0) but the packed bank "
+                "has NO spare tail (loading ran without MP_EPLB env, or the "
+                "R budget divides to zero per rank): every fill move will be "
+                "SKIPPED at the byte-compat gate — effective behavior is "
+                "swap-only.",
+            )
     driver = MpEplbDriver(
         runtime, ep_size, ep_rank, counters=counters, window_pair=window_pair,
     )

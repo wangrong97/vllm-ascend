@@ -164,7 +164,13 @@ class GS32ExpertWeights:
 
             self.activation = vq2a8_gs32_activation
         self.specs = layer_spec.specs
-        self.expert_slots = {expert: slot for slot, expert in enumerate(layer_spec.expert_ids)}
+        # Live expert -> slot map only (typed spare sentinels -1/-2 in
+        # layer_spec.expert_ids are excluded: they have no logical identity).
+        self.expert_slots = {
+            expert: slot
+            for slot, expert in enumerate(layer_spec.expert_ids)
+            if expert >= 0
+        }
         self.num_experts = layer.vq2a8_num_experts
         self.allow_padding = getattr(layer, "vq2a8_ep_size", 1) > 1
         self._initialize_full_ffn(layer, _test_ops, startup_state)
@@ -174,15 +180,22 @@ class GS32ExpertWeights:
 
         self.full_ffn_bank = layer.vq2a8_full_ffn_bank
         bank = self.full_ffn_bank
-        if bank["expert_ids"] != tuple(self.expert_slots):
+        spare_indices = bank.get("spare_indices", frozenset())
+        live_ids = tuple(e for i, e in enumerate(bank["expert_ids"]) if i not in spare_indices)
+        if live_ids != tuple(sorted(self.expert_slots)):
             raise ValueError("Full FFN resident expert order does not match the loaded layer.")
         if not 1 <= self.num_experts <= MAX_GROUPED_EXPERTS or len(self.expert_slots) > MAX_GROUPED_EXPERTS:
             raise ValueError("GS32 full_ffn requires 1..256 logical and at most 256 resident experts.")
-        resident_ids = bank["expert_ids"]
-        if any(type(expert) is not int or not 0 <= expert < self.num_experts for expert in resident_ids) or tuple(
-            resident_ids
-        ) != tuple(sorted(set(resident_ids))):
+        if (
+            any(type(expert) is not int or not 0 <= expert < self.num_experts for expert in live_ids)
+            or tuple(live_ids) != tuple(sorted(set(live_ids)))
+        ):
             raise ValueError("Full FFN identity routes require sorted unique resident expert IDs in logical range.")
+        if any(
+            i in spare_indices and not 0 <= bank["expert_ids"][i] < max(1, live_ids[-1] + 1 if live_ids else 1)
+            for i in range(len(bank["expert_ids"]))
+        ):
+            raise ValueError("Full FFN spare slots must carry a valid live placeholder ID.")
         self.device = layer.vq2a8_anchor.device
         self.device_router = vq2a8_gs32_routes
         if startup_state is not None:
@@ -197,12 +210,15 @@ class GS32ExpertWeights:
         self.full_ffn_expert_ids = torch.tensor(bank["expert_ids"], dtype=torch.int64, device=self.device)
         self.full_ffn_logical_slots = torch.full((self.num_experts,), -1, dtype=torch.int64, device=self.device)
         # Spare-slot bookkeeping (79450ab65 restored): spare positions come
-        # from the bank builder; expert_ids there already carry the safe
-        # placeholder (first live expert), so routing metadata stays valid.
+        # from the bank builder; expert_ids there carry the safe live
+        # placeholder, and logical_slots is written ONLY at live positions —
+        # writing the arange over the full (duplicated) id list would point
+        # the donor expert's logical route at a spare slot.
         self.full_ffn_spare_indices = frozenset(bank.get("spare_indices", frozenset()))
         if self.expert_slots:
-            self.full_ffn_logical_slots[self.full_ffn_expert_ids] = torch.arange(
-                len(self.expert_slots), device=self.device
+            live_slots = sorted(self.expert_slots.values())
+            self.full_ffn_logical_slots[self.full_ffn_expert_ids[live_slots]] = torch.tensor(
+                live_slots, dtype=torch.int64, device=self.device
             )
 
     def _apply_full_ffn(self, hidden, group_list, group_type, limit, capturing):
