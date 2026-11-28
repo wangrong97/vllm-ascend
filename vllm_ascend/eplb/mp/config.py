@@ -35,6 +35,9 @@ DEFAULT_REPLICA_SLOTS_MXFP4 = 2
 DEFAULT_STAGING_BUFFERS = 2
 DEFAULT_TAU_TOKEN = 0.10
 DEFAULT_TAU_SLOW = 0.05
+# Planning (heat) window length override: 0 = legacy auto (min(64, layers)).
+# >64 needs explicit values (night mod 2026-11-28 exp2: 100..3000 steps).
+DEFAULT_HEAT_STEPS = 0
 DEFAULT_TAU_REVOKE = 0.02
 DEFAULT_REVOLVE_HYSTERESIS = 2
 DEFAULT_EWMA_LAMBDA = 0.05
@@ -60,6 +63,12 @@ _OPTION_KEYS = frozenset(
         "improvement_eps",
     }
 )
+
+
+def _non_negative_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"mp-eplb option {name} must be a non-negative int, got {value!r}.")
+    return value
 
 
 def _positive_int(value, name: str, *, allow_zero: bool = False) -> int:
@@ -92,6 +101,7 @@ class MPEplbOptions:
     staging_buffers: int = DEFAULT_STAGING_BUFFERS
     tau_token: float = DEFAULT_TAU_TOKEN
     tau_slow: float = DEFAULT_TAU_SLOW
+    heat_steps: int = DEFAULT_HEAT_STEPS
     tau_revoke: float = DEFAULT_TAU_REVOKE
     revoke_hysteresis: int = DEFAULT_REVOLVE_HYSTERESIS
     ewma_lambda: float = DEFAULT_EWMA_LAMBDA
@@ -139,6 +149,7 @@ def get_mp_eplb_options(native_options: dict | None) -> MPEplbOptions:
         staging_buffers=_positive_int(raw.get("n_stage", DEFAULT_STAGING_BUFFERS), "n_stage"),
         tau_token=_fraction(raw.get("tau_token", DEFAULT_TAU_TOKEN), "tau_token"),
         tau_slow=_fraction(raw.get("tau_slow", DEFAULT_TAU_SLOW), "tau_slow"),
+        heat_steps=_non_negative_int(raw.get("heat_steps", DEFAULT_HEAT_STEPS), "heat_steps"),
         tau_revoke=_fraction(raw.get("tau_revoke", DEFAULT_TAU_REVOKE), "tau_revoke", upper=2.0),
         revoke_hysteresis=_positive_int(
             raw.get("revoke_hysteresis", DEFAULT_REVOLVE_HYSTERESIS), "revoke_hysteresis"

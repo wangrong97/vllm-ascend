@@ -237,6 +237,10 @@ class MPEplbController:
         return self.step >= self._heat_steps()
 
     def _heat_steps(self) -> int:
+        # Explicit override (night mod 2026-11-28 exp2: planning-period sweep
+        # 100..3000); 0 = legacy auto window min(64, num_layers).
+        if getattr(self.options, "heat_steps", 0):
+            return max(1, int(self.options.heat_steps))
         return max(1, min(64, self.num_layers))  # V1: compact heat window
 
     def _algo_steps(self) -> int:

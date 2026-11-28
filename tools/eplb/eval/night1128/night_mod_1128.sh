@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# night_mod_1128.sh — 夜间双实验编排(2026-11-29 00:00 起)
+#
+# 实验1: vllm 服务侧并发扫描 batch = 8/16/24/32/48/64
+#   每组: off 与 混精eplb 热点专家交换(swap-only, tau_slow=0.005 保证提案)
+#   每组两遍(防波动, 同一 serve 连续两轮 press), 定长输入128/输出512(ignore_eos)
+# 实验2: 固定 batch=32, 规划周期 heat_steps = 100/500/1000/1500/2000/2500/3000
+#   分组/重复同实验1(EPLB_OPTIONS.heat_steps 控制, 基线=两组的 off)
+# 全部: 不抓 profiling; GSM8K 全量300条内容(定长化); PD8 分离;
+#   每组从日志确认 plan/搬运生效(planned moves>0 且 applied>0 → gate 记录);
+#   完成后绘图: TPOT/吞吐 vs batch / vs heat_steps(两 rep 均值±range) + SUMMARY.md
+#
+# 断点续跑: 组目录 .done 跳过。输出: output/night_mod_1128/
+set -uo pipefail
+
+REPO=/mnt/share/w00608002/work/eplb/vllm-ascend
+OUT=${OUT:-/mnt/share/w00608002/work/eplb/output/night_mod_1128}
+MODEL=${MODEL:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103}
+BATCHES=${BATCHES:-"8 16 24 32 48 64"}
+HEATS=${HEATS:-"100 500 1000 1500 2000 2500 3000"}
+EXP2_BATCH=${EXP2_BATCH:-32}
+IN_TOK=${IN_TOK:-128}
+OUT_TOK=${OUT_TOK:-512}
+N_PROMPTS=${N_PROMPTS:-300}
+mkdir -p "$OUT"
+echo $$ > "$OUT/.supervisor_pid"
+log() { echo "[night][$(date '+%F %T')] $*" | tee -a "$OUT/supervisor.log"; }
+
+hbm_all() { npu-smi info 2>/dev/null | grep -oE "[0-9]+ +/ 98304" | awk '{print $1}'; }
+hbm_of() { hbm_all | awk -v i=$(($1 + 1)) 'NR==i{print $1; exit}'; }
+
+clean_npu() {
+  for pat in '[r]un_pd_w2a8' '[l]oad_balance_proxy' '[v]llm.entrypoints' '[f]ixedlen_gsm8k'; do
+    for p in $(ps -eo pid,cmd | awk -v pat="$pat" '$0 ~ pat {print $1}'); do kill -9 "$p" 2>/dev/null; done
+  done
+  sleep 3
+  for p in $(ls /proc | grep -E '^[0-9]+$'); do
+    ls -l "/proc/$p/fd" 2>/dev/null | grep -q davinci && kill -9 "$p" 2>/dev/null
+  done
+}
+
+wait_hbm() {  # 等 8 卡回基线(≤6.5GB)
+  for i in $(seq 1 30); do
+    local high=0
+    while read -r mb; do (( mb > 6500 )) && high=$((high+1)); done < <(hbm_all)
+    (( high == 0 )) && return 0
+    sleep 20
+  done
+  log "警告: HBM 未完全回落, 继续"
+}
+
+run_press() {  # $1 dir $2 tag $3 concurrency
+  python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
+    --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
+    --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency "$3" \
+    --num-prompts "$N_PROMPTS" --out "$1" --tag "$2" >> "$1/press.log" 2>&1
+}
+
+run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_options(""=off)
+  local exp=$1 point=$2 mode=$3 conc=$4 opts=$5
+  local gdir="$OUT/$exp/${point}_${mode}"
+  [[ -f "$gdir/.done" ]] && { log "跳过 $exp/$point/$mode"; return 0; }
+  mkdir -p "$gdir"
+  log "==== $exp/$point/$mode 开始 (conc=$conc opts=${opts:-off}) ===="
+  clean_npu; sleep 5; wait_hbm
+  local envs=(MODEL_P="$MODEL" MODEL_D="$MODEL")
+  if [[ "$mode" != "off" ]]; then
+    envs+=(EPLB_MODE=dynamic EPLB_OPTIONS="$opts")
+  fi
+  ( cd "$REPO" && env "${envs[@]}" nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy \
+      > "$gdir/pd.log" 2>&1 & )
+  local ok=0
+  for i in $(seq 1 40); do
+    local P D PR
+    P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
+    [[ "$P$D$PR" == "111" ]] && { ok=1; log "$exp/$point/$mode READY (${i}x20s)"; break; }
+    grep -qm1 'one instance exited' "$gdir/pd.log" 2>/dev/null && break
+    sleep 20
+  done
+  if [[ "$ok" != "1" ]]; then
+    log "$exp/$point/$mode 起服失败(留样)"; touch "$gdir/.failed"; return 1
+  fi
+  for rep in 1 2; do
+    run_press "$gdir" "rep$rep" "$conc"
+    log "$exp/$point/$mode rep$rep rc=$? tpot=$(python3 -c "import json;print(json.load(open('$gdir/rep${rep}_summary.json'))['TPOT_ms']['avg'])" 2>/dev/null || echo '?')"
+    grep -aq "No available shared memory" "$gdir/pd.log" 2>/dev/null && { log "$exp/$point/$mode rep$rep 引擎 wedge!"; touch "$gdir/.failed"; break; }
+  done
+  # 搬运生效确认(dyn 组): planned moves>0 且 applied>0
+  if [[ "$mode" != "off" ]]; then
+    local planned applied
+    planned=$(grep -ac "planned.*moves=[1-9]" "$gdir/pd.log" 2>/dev/null || echo 0)
+    applied=$(grep -acE "migrate: layer=.*applied=[1-9]" "$gdir/pd.log" 2>/dev/null || echo 0)
+    echo "planned_lines=$planned applied_lines=$applied" > "$gdir/migration_gate.txt"
+    log "$exp/$point/$mode 搬运确认: planned=$planned applied=$applied"
+  fi
+  grep -a "\[mp-eplb\]" "$gdir/pd.log" > "$gdir/mp_eplb_cycles.log" 2>/dev/null || true
+  clean_npu
+  [[ -f "$gdir/rep2_summary.json" ]] && touch "$gdir/.done" && log "==== $exp/$point/$mode 完成 ====" || { touch "$gdir/.failed"; return 1; }
+}
+
+SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05,"tau_slow":0.005}'
+
+# ---- 实验1: 并发扫描 ----
+for b in $BATCHES; do
+  run_group exp1 "b$b" off "$b" ""
+  run_group exp1 "b$b" dyn "$b" "$SWAP_OPTS"
+done
+
+# ---- 实验2: 规划周期扫描(batch 固定) ----
+for h in $HEATS; do
+  HOPTS=$(echo "$SWAP_OPTS" | sed "s/}/,\"heat_steps\":$h}/")
+  run_group exp2 "h$h" off "$EXP2_BATCH" ""
+  run_group exp2 "h$h" dyn "$EXP2_BATCH" "$HOPTS"
+done
+
+# ---- 汇总 + 绘图 ----
+python3 "$REPO/tools/eplb/eval/night1128/plot_night_mod.py" --out "$OUT" >> "$OUT/supervisor.log" 2>&1 || log "绘图失败(可晨间手动重跑)"
+log "全部完成"
