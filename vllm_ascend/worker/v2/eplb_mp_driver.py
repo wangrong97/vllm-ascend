@@ -545,6 +545,16 @@ def _global_quant_types(model_path: str, num_experts: int) -> dict[str, dict[int
 
 
 
+def _bank_slot_exists(slot: int, local_n: int) -> bool:
+    """Whether a (dst/src) slot is a REAL packed-bank slot.
+
+    The op2 GS32 bank has no spare tail capacity (§11 #3): only slots
+    ``[0, local_n)`` exist on device. Replica-mode fills address spare
+    slots ``>= local_n`` and must be skipped, not installed.
+    """
+    return 0 <= slot < local_n
+
+
 def create_mp_eplb_driver(model_runner):
     """Create the driver after load_model when dynamic MP-EPLB is enabled.
 
@@ -711,12 +721,25 @@ def create_mp_eplb_driver(model_runner):
         disagree across ranks, skip one side of a P2P pair and wedge the
         peer's wait(). An endpoint is installable iff the arriving
         expert's per-projection byte size equals the slot's packed
-        baseline size on that layer."""
+        baseline size on that layer.
+
+        Spare-slot guard (2026-11-28, 8-card replica capture): the op2
+        packed bank has NO spare tail capacity (§11 #3) — slots >= local_n
+        do not exist on device. Replica fills target such slots; the type
+        bitmap below only covers the real slots. Without this guard the
+        fill path raises IndexError inside the async flush worker, the
+        controller wedges in PHASE_MIGRATE and every later window is
+        dropped. Skipping (not raising) lets the cycle complete and the
+        machine return to heat — R>0 degrades to swap-only behavior until
+        spare-capable banks land.
+        """
         table_l = per_layer[layer]
 
         def endpoint_ok(arriving, rank, slot) -> bool:
             if arriving is None:
                 return True
+            if not _bank_slot_exists(slot, local_n):
+                return False
             for projection in ("w13", "w2"):
                 slot_t = slot_type(rank, layer, projection, slot)
                 arriving_t = table_l[projection].get(arriving, "vq2")
@@ -768,6 +791,16 @@ def create_mp_eplb_driver(model_runner):
         "are not wired yet — outputs during migration cycles are incorrect; "
         "use throwaway traffic until they land."
     )
+    if any(v > 0 for v in options.replica_slots.values()):
+        logger.warning(
+            "[mp-eplb] replica slots requested (R>0) but the op2 packed bank "
+            "has NO spare tail capacity (§11 #3): every fill move will be "
+            "SKIPPED at the byte-compat gate — effective behavior is "
+            "swap-only until spare-capable banks land (8-card replica "
+            "capture 2026-11-28: fills targeted slot %d on a %d-slot bank, "
+            "IndexError wedged the controller in PHASE_MIGRATE).",
+            local_n, local_n,
+        )
     driver = MpEplbDriver(
         runtime, ep_size, ep_rank, counters=counters, window_pair=window_pair,
     )

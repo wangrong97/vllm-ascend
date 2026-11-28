@@ -918,6 +918,35 @@ class TestByteCompatGate:
     """Per-layer packed types differ (43 distinct sets): moves whose arriving
     expert sizes mismatch the slot's packed regions are skipped at prepare."""
 
+    def test_spare_slot_fill_skipped_not_raised(self):
+        """R>0 fills target spare slots >= local_n; the op2 bank has no spare
+        tail capacity (§11 #3). The gate must SKIP such moves, never raise —
+        an exception in the async flush worker wedges the controller in
+        PHASE_MIGRATE and drops every later window (8-card replica capture,
+        2026-11-28)."""
+        from vllm_ascend.worker.v2.eplb_mp_driver import _bank_slot_exists
+
+        assert _bank_slot_exists(0, 64) and _bank_slot_exists(63, 64)
+        assert not _bank_slot_exists(64, 64)   # first spare slot → skip
+        assert not _bank_slot_exists(70, 64)   # beyond bank entirely
+        assert not _bank_slot_exists(-1, 64)   # never a valid slot
+        # End-to-end: a fill move to a spare slot is dropped at prepare,
+        # the cycle closes cleanly (no wedge), same executor path as prod.
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        placement = _placement(spare=(2, 2))
+        compat = lambda layer, move: _bank_slot_exists(move.dst_slot, 4)
+        executor = MigrationExecutor(
+            placement, {}, InMemoryCommBackend(), compat_checker=compat
+        )
+        spare_fill = type("M", (), {
+            "kind": MOVE_FILL, "expert_id": 0, "quant_type": "vq2",
+            "src_rank": 0, "src_slot": 0, "dst_rank": 1, "dst_slot": 4,
+            "evicted_expert": None,
+        })()
+        ops = executor.prepare_layer(0, [spare_fill], staging_capacity=8)
+        assert ops == [] and executor.pending_device_commits() == 0
+        executor.commit_layer(0)  # empty transfer closes; phase can leave MIGRATE
+
     def test_incompatible_move_skipped_at_prepare(self):
         options = get_mp_eplb_options({"eplb": "dynamic"})
         placement = _placement(spare=(2, 2))
