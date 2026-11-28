@@ -427,11 +427,13 @@ def _extend_moe_config_with_mp_eplb_spares(args, kwargs) -> None:
             spares = sum(_mp_eplb_spare_slots(ep_size))
             if spares:
                 cfg.num_local_experts = num_local + spares
-                # Physical expert space = logical + global spare budget (the
+                # Physical expert space = logical + GLOBAL spare budget (the
                 # baseline's own mechanism): npu_moe_init_routing validates
                 # expert_end <= expert_num where the per-rank active range is
                 # [rank*capacity, +capacity) — capacity-blocked physical ids.
-                cfg.global_redundant_expert_num = spares
+                # The kernel field wants the GLOBAL total (per-rank spares x
+                # ep_size), not the per-rank count.
+                cfg.global_redundant_expert_num = spares * ep_size
 
 
 class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
@@ -476,7 +478,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.moe_load: torch.Tensor | None = None
         self.ascend_expert_map: torch.Tensor | None = None
         self.log2phy: torch.Tensor | None = None
-        self.global_redundant_expert_num: int = 0
+        # MP-EPLB spare budget (path B): the config extension ran before
+        # super().__init__, so moe_config already carries the global spare
+        # count — read it back so the routing input feeds the dispatch
+        # kernel's expert_num = logical + spares (capacity-blocked space).
+        self.global_redundant_expert_num: int = int(
+            getattr(self.moe_config, "global_redundant_expert_num", 0) or 0
+        )
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
         if not self._use_v2_model_runner:

@@ -246,7 +246,7 @@ def test_spare_tail_bank_layout_matches_planner_slot_order(modules, world, rank,
     assert bank["spare_indices"] == frozenset(range(len(live), total))
     assert len(bank["expert_ids"]) == total
     assert bank["expert_ids"][: len(live)] == live
-    assert bank["expert_ids"][len(live):] == (live[-1],) * (n_vq2 + n_mx4)
+    assert bank["expert_ids"][len(live):] == tuple(range(len(live), total))  # synthetic unique spare ids
     # driver contract: slot count + padded global map
     assert layer.vq2a8_num_experts == total
     assert layer.vq2a8_local_global_expert_ids == scheme.placement.global_ids + (-1,) * (n_vq2 + n_mx4)

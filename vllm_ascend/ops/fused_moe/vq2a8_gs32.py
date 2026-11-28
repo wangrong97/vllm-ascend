@@ -192,10 +192,10 @@ class GS32ExpertWeights:
         ):
             raise ValueError("Full FFN identity routes require sorted unique resident expert IDs in logical range.")
         if any(
-            i in spare_indices and not 0 <= bank["expert_ids"][i] < max(1, live_ids[-1] + 1 if live_ids else 1)
+            i in spare_indices and not len(live_ids) <= bank["expert_ids"][i] < len(bank["expert_ids"])
             for i in range(len(bank["expert_ids"]))
         ):
-            raise ValueError("Full FFN spare slots must carry a valid live placeholder ID.")
+            raise ValueError("Full FFN spare slots must carry unique synthetic IDs beyond the live prefix.")
         self.device = layer.vq2a8_anchor.device
         self.device_router = vq2a8_gs32_routes
         if startup_state is not None:

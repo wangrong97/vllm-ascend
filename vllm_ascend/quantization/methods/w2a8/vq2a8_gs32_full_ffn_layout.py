@@ -130,9 +130,17 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
     # for spares carry the LAST live id (valid, non-decreasing — the
     # metadata identity-route prefix stays sorted).
     spare_indices = frozenset(i for i, e in enumerate(experts) if e < 0)
-    live_ids = [e for e in experts if e >= 0]
-    last_live = live_ids[-1] if live_ids else 0
-    routed_ids = tuple(e if e >= 0 else last_live for e in experts)
+    live_count = sum(1 for e in experts if e >= 0)
+    # Spare placeholder ids: SYNTHETIC, unique, ascending beyond the live
+    # prefix (len(live), len(live)+1, ...) — duplicates of a live id break
+    # the routing metadata's strictly-increasing invariant and invalidate
+    # EVERY layer's grouped compute (43/43 validity failures, 8-card
+    # replica_test2). Synthetic ids sit inside [0, num_experts) and receive
+    # zero routed tokens.
+    routed_ids = tuple(
+        e if e >= 0 else live_count + sum(1 for x in experts[:i] if x < 0)
+        for i, e in enumerate(experts)
+    )
 
     def slot_type_of(expert, kind_types):
         if expert == VQ2_SPARE_SENTINEL:
