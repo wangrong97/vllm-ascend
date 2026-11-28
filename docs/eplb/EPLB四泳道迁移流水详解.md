@@ -15,7 +15,9 @@
 5. [泳道 3:decode 流(drain + install)](#5-泳道-3decode-流drain--install)
 6. [四泳道同步关系图](#6-四泳道同步关系图)
 7. [D2H 本地窗口详解](#7-d2h-本地窗口详解)
-8. [汇总表](#8-汇总表)
+8. [放置镜像 mirror 详解](#8-放置镜像-mirror-详解)
+9. [迁移语义:交换 vs 复制](#9-迁移语义交换-vs-复制)
+10. [汇总表](#10-汇总表)
 
 ---
 
@@ -314,7 +316,147 @@ D2H 传的就是这个 window: [43 步, 43 层, 64 本地专家] ≈ 956KB int64
 
 ---
 
-## 8. 汇总表
+## 8. 放置镜像 mirror 详解
+
+### 它是什么
+
+```python
+controller.placement = {
+    0: BankSlotTable,   # rank 0 的放置表
+    1: BankSlotTable,   # rank 1 的放置表
+    2: BankSlotTable,   # rank 2 的放置表
+    3: BankSlotTable,   # rank 3 的放置表
+}
+```
+
+每个 `BankSlotTable` 内部:
+
+```python
+slots[("w13", "vq2")]   = [0, 1, 2, ..., 63, -1, -1]  # 该 rank 各槽放的专家 ID(-1=空)
+slots[("w13", "mxfp4")] = [...]
+slots[("w2",  "vq2")]   = [...]
+slots[("w2",  "mxfp4")] = [...]
+slot_types               = [("vq2","vq2"), ("vq2","mxfp4"), ...]  # 每槽固定的字节类型对
+type_of                  = {"w13": {0:"vq2", 1:"mxfp4", ...}, "w2": {...}}  # 专家自身类型
+```
+
+### 它"镜像"的是什么
+
+```
+NPU 设备侧(真实状态):                    主机侧(mirror):
+┌──────────────────────────┐            ┌──────────────────────────┐
+│ rank 0                   │            │ placement[0]             │
+│   bank slot 3: expert 42 │ ←─ 镜像 ─→ │   slots[("w13","vq2")][3]=42 │
+│   bank slot 7: expert 130│            │   slots[("w13","vq2")][7]=130│
+│   (字节内容在显存)       │            │   (仅记录编号, 无字节)  │
+└──────────────────────────┘            └──────────────────────────┘
+```
+
+**mirror 不存权重字节**,只存编号和类型——它是"哪个人住在哪个房间"的登记簿,不是房间里的人。
+
+### 谁在用 mirror
+
+| 消费者 | 用法 |
+| --- | --- |
+| **泳道 0 的窗口散射** | `live_scatter_index()`: 读 mirror 知道本 rank 槽 i 现在住的是逻辑专家几 → 把计数散射到正确的全局列 |
+| **泳道 1 的规划器** | `rank_cost()` 计算: 遍历 mirror 各 rank 的 active 专家 → 算成本 → 选 swap 对 |
+| **泳道 2 的 P2P 源查找** | `send_slices()` 用 `slot_of(expert)` 在 mirror 里找到源槽 → 切 bank 字节区间发送 |
+| **泳道 3 的 log2phy 重建** | `_rebuild_routing_remap()` 遍历 mirror 全部槽位 → 生成 logical→physical 映射 |
+
+### 为什么需要 mirror
+
+| 没有 mirror 的话 | 有了 mirror |
+| --- | --- |
+| 要查"expert 130 在哪" → 必须读 NPU 设备上的索引张量 → 每次查询都是一次 D2H 同步(微秒~毫秒级) | 纯 Python dict 查找(纳秒级),零设备交互 |
+| 规划器(Python)每步都要跟设备通信 | 规划器只跟 mirror 交互,**完全不碰设备** |
+| P2P 源槽定位需要设备查询 | mirror 里 `slot_of(expert)` 秒查 |
+
+### 一致性:mirror 何时更新
+
+```
+迁移周期内:
+  unit 1~82(非末层): mirror 不动 ←─ _MoveCarrier(apply_mirror=False)
+  unit 83(末层):     mirror 更新 ←─ _apply(move) 生效(swap/fill/evict)
+
+也就是说:
+  - P2P 传输 82 层期间, mirror 还是旧状态(源槽查找仍指向旧位置 ✓)
+  - 第 83 层 commit 后, mirror 才切换到新状态
+  - 下一周期的散射/规划/查找都基于新 mirror
+```
+
+这个"**只在末层变更**"的设计正是 bug N 的修复——如果每层都改 mirror,第 1 层搬完后 mirror 指向新位置,第 2~43 层的 P2P 源槽查找就落空了。
+
+### mirror 与 log2phy 的关系
+
+```
+mirror:      "expert 130 在 rank 0 的 slot 7"       (放置事实)
+                       ↓ 重建
+log2phy[130] = 0 × 64 + 7 = 7                        (路由映射: 逻辑→物理)
+                       ↓ 消费
+topk_ids = log2phy[topk_ids]                         (token 重定址)
+```
+
+mirror 是**登记簿**,log2phy 是从登记簿**导出的查找表**——设备侧的图回放读 log2phy(值更新,图不重捕),Python 侧的规划/P2P 读 mirror。两者在"周期完全落位后"同步。
+
+---
+
+## 9. 迁移语义:交换 vs 复制
+
+### 当前行为(swap-only)
+
+```
+rank 2 (热, 48977 rows)          rank 0 (冷, 25683 rows)
+  slot 3: expert 130 ←─1557──┐    slot 7: expert 42 ←─300───┐
+                              │                                │
+         ┌──── P2P 双向 ─────┴────────────────────────────────┘
+         │
+         ▼
+  swap 后:
+  rank 2 slot 3: expert 42 (冷的来)    rank 0 slot 7: expert 130 (热的走)
+```
+
+- **e_out(热专家 130)离开 rank 2 的槽**, 字节搬到 rank 0
+- **e_in(冷专家 42)离开 rank 0 的槽**, 字节搬到 rank 2
+- **每个 rank 的专家数量不变** —— 只是内容换了
+
+### 为什么不能复制
+
+| 限制 | 根源 |
+| --- | --- |
+| EPLB 参数 | `R_vq2=0, R_mx4=0` —— 副本数为零 |
+| bank 物理结构 | **spare 尾槽已整体移除**(实现文档 §11 #3) —— 内核对 count=0 组输出 NaN, spare 进 parameter shape 曾致启动挂死(8b5f75981) |
+| fill 路径 | `_pick_fill_target` 虽然有代码, 但 `free_slots` 返回空集(无 spare) → fill 永远无目标 |
+
+### 与基线/DeepInfer 的对比
+
+| | 基线 vLLM EPLB | DeepInfer | mp-eplb(当前) |
+| --- | --- | --- | --- |
+| 冗余专家 | ✅ 4 个/rank(prefill) | ✅ 1 个/rank(decode) | ❌ **0 个**(swap-only) |
+| 热点处理 | **复制**到 spare 槽 → 多副本分流 | **复制** → 副本轮转表分流 | **交换**到冷槽 |
+| 分流机制 | `expert_replica_routing_table`(rank 感知轮转) | 副本轮转 gather | 无(单副本) |
+| 收益上限 | 热点吞吐 × 副本数 | 同左 | 仅均衡 rank 间分布 |
+
+### 交换的局限
+
+```
+交换前:  rank2 cost = 48977,  rank0 cost = 25683   (max/mean = 1.91×)
+交换后:  rank2 cost = ~42000,  rank0 cost = ~33000  (max/mean ≈ 1.37×)
+                                    ↑ 改善有限, 无法低于 max(mean) 约束
+```
+
+**根本差异**:复制可以把一个 1557 行的热专家分给两个 rank 各 ~778 行;交换只能把它整个搬走,同时还要接收一个冷专家回来。在热点集中度不高(1.91×)时交换够用,但**无法突破单专家的物理上限**。
+
+### 要实现复制需要什么
+
+1. **#3 spare 容量**: bank 需要额外槽位 —— 要么内核支持 count=0 组不输出 NaN, 要么恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape;
+2. **ReplicaAllocator 启用**: R_vq2/R_mx4 > 0 时 Stage A 会做 EPLB 论文的摊余贪心分配;
+3. **SplitTable 快环**(#6): 多副本的 token 分流需要查表插入路由后。
+
+这三项正是实现文档 §11 台账上标"正式可用前需补"的核心项。
+
+---
+
+## 10. 汇总表
 
 | | 泳道 0(记账) | 泳道 1(规划) | 泳道 2(迁移) | 泳道 3(安装) |
 | --- | --- | --- | --- | --- |
