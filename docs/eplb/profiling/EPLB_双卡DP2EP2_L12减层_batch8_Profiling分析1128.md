@@ -1,7 +1,7 @@
 # EPLB 双卡减层 A/B Profiling 分析报告（优化后实现验证）
 
 > 数据源: `output/d2_ab_levels_1128/{off,dyn_opt}/`（D rank 0 = dp0/ep0, 卡 4, 2026-11-28 采集）
-> 配置: 双卡(4,5) DP2×EP2 · L12 减层 identity 模型(硬链) · FULL_DECODE_ONLY decode 图 · 客户端并发 8 · gsm8k perf 变体 × 64 条（输出全打满 512 token）
+> 配置: 双卡(4,5) DP2×EP2 · L12 减层 identity 模型(硬链) · FULL_DECODE_ONLY decode 图 · **vllm 服务侧并发 8**（运行 seqs 总数; DP2 每 rank decode batch ≈ 4, 图桶命中 4）· gsm8k perf 变体 × 64 条（输出全打满 512 token）
 > 代码: `11c58de3d`（层次1 ring 累计 + 层次2 融合算子已实现，开关尚在；dyn_opt=默认组合）。
 > 后续 `9daa25c9f`/`ebac8e724` 将开关与 plan-only 删除，优化后实现成为唯一形态——本报告即该唯一形态的基线验证。
 > 解析工具: `torch_npu.profiler.analyse` + `tools/eplb/eval/analyze_d2_ab_traces.py`（流式 dequeue 事件扫描，两组各 1.36GB trace_view.json）
@@ -30,7 +30,8 @@
 | 硬件/并行 | 卡 4,5（Ascend950DT），DP2×EP2（256 专家 → 每 rank 128） |
 | 模型 | identity-v3-export **L12 减层**（43→12 层，硬链构建，`make_reduced_model.py`；输出为乱码，仅性能用途） |
 | 执行形态 | 单实例 FULL_DECODE_ONLY decode 图 + eager 分块 prefill，`MAX_LEN=8192`，非 PD |
-| 负载 | `gsm8k_gen_0_shot_cot_str_perf` × 64 条，客户端并发 8（ais_bench `--host-port 9003`） |
+| 负载 | `gsm8k_gen_0_shot_cot_str_perf` × 64 条（ais_bench `--host-port 9003`） |
+| **服务侧并发** | **8 个运行 seqs**（serve 日志 `Running:` 稳态 4+4, 瞬时 5+3）；每 rank decode batch ≈ 4，图桶 `[1,2,4,8..]` 命中 4；客户端 in-flight 恒 8 → 服务侧并发即 8 |
 | 输出长度 | **两组 64 条全部打满 512**（减层模型不吐 EOS）→ decode 步数严格一致，A/B 无长度混杂 |
 | 组别 | `off`（EPLB 关闭）vs `dyn_opt`（ring 累计 + 融合算子 + 真实搬运，swap-only R=0） |
 | profiling | `/start_profile` → 64 条压测 → `/stop_profile`；dp0 rank trace 各 3566/3644 文件 |
@@ -136,6 +137,7 @@ dyn_opt 全程（warmup + profiling 窗口）真实迁移**确实发生且规模
 | --- | --- | --- |
 | 模型/层 | 全量 43 层 identity | L12 减层 identity |
 | 并行 | PD 分离 8 卡，D 侧 DP4×EP4 | 单机双卡 DP2×EP2 |
+| 服务侧并发 | 8 seqs（D 侧 DP4 每 rank ≈ 2） | 8 seqs（DP2 每 rank ≈ 4） |
 | 记账形态 | v4 per_step（每步 stack+zero+D2H） | ring 累计 + 融合核 |
 | 图内插入点/步 | 129~172 | 12~24 |
 | TPOT 增量 | +1400 μs（+4.8%） | **+300 μs（+2.1%）** |
