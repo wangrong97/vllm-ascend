@@ -130,7 +130,9 @@ step0_trial() {
     --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency 32 \
     --num-prompts 400 --out "$tdir" --tag trial > /dev/null 2>&1
   sleep 5
-  local ratio
+  local ratio planned applied
+  planned=$(grep -ac "planned.*moves=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
+  applied=$(grep -acE "migrate: layer=.*applied=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
   ratio=$(python3 - "$tdir/pd.log" <<'PY'
 import re, sys
 loads = None
@@ -143,13 +145,14 @@ for line in open(sys.argv[1], errors="replace"):
 print(f"{max(loads)/max(1,min(loads)):.3f}" if loads else "0")
 PY
 )
-  log "步骤0 实测 rank 失衡 = $ratio"
+  log "步骤0 判定: plan提案=${planned}条 搬运执行=${applied}条 rank失衡=${ratio}"
+  echo "planned_lines=$planned applied_lines=$applied rank_ratio=$ratio" > "$tdir/migration_gate.txt"
   local decided=0
-  if python3 -c "exit(0 if float('$ratio' or 0) >= 1.05 else 1)" 2>/dev/null; then
-    log "存在真实失衡(≥1.05), 保留 GSM8K 原集"
+  if [[ "${planned:-0}" -ge 1 && "${applied:-0}" -ge 1 ]]; then
+    log "plan 与热点专家交换均真实生效, 保留 GSM8K 原集"
     decided=1
   else
-    log "无明显失衡, 启动虚拟数据集构造(目标 1.9×, 经验法)"
+    log "plan/搬运未真实生效(planned=$planned applied=$applied), 启动虚拟数据集构造(目标 1.9×, 经验法)"
     python3 "$REPO/tools/eplb/eval/night1128/skewed_dataset_builder.py" \
       --pd-log "$tdir/pd.log" --tokenizer "$MODEL" \
       --target-ratio 1.9 --out "$OUT/virtual" >> "$OUT/supervisor.log" 2>&1 || true
