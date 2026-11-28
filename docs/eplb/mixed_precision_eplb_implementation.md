@@ -23,6 +23,7 @@
 10. [测试与验证](#10-测试与验证)
 11. [已知边界与接线 TODO](#11-已知边界与接线-todo)
 12. [真实搬运 bring-up 修复台账与最终验证(2026-11-23 ~ 11-27)](#12-真实搬运-bring-up-修复台账与最终验证2026-11-23--11-27)
+13. [双模迁移:swap(R=0)+ 冗余复制(R>0)](#13-双模迁移swapr0--冗余复制r0)
 
 ---
 
@@ -377,6 +378,7 @@ tools/eplb/serve/run_pd_w2a8_eager_graph.sh            # 仓库内
 | 回归基线 / 灰度发布 | `off`(默认,零开销) |
 | 观察慢环行为/负载分布(不改放置) | `dynamic`(当前即 plan_only,逐 cycle 日志) |
 | 混精感知 vs 标准对照 | `dynamic` vs `dynamic_uniform` |
+| **swap-only vs 冗余复制** | `R_vq2=0`(默认,纯交换) vs `R_vq2>0`(副本+交换共存,§13) |
 | `static`/`static_uniform` | **当前生产路径不驱动**(仅测试/手工 `run_static_once()`) |
 
 ---
@@ -553,7 +555,7 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 | --- | --- | --- | --- |
 | 1 | `plan_only` → 真实迁移切换 | **✅ 端到端闭合(2026-11-27)**:`EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1` 生效形态经全链真机验证——类型感知 planner(`d266eddf2`,swap/fill 候选先过槽位类型对)→ 全层 units 迁移(cycle 逐层 50 applied)→ gloo 控制面聚合(`458bbc89b`,楔死根因修复,DP 非锁步下 device all_reduce 与图内 all2all 顺序错配)→ migration stream P2P + 分代 staging + decode 流步间隙 install → log2phy 周期落位翻转。dynamic/uniform 迁移后对话 **32/32+8/8 全对**、五轮负载零挂;三组 profiling(P+D 双侧 17~18G/组)已采 | 待办:UNSAFE 门摘除前的 #3/#5 深化、combine 侧 expert_map 观察项、性能对比分析(数据已齐) |
 | 2 | `_sync_device_indexes` 写 `weights.resident_mask` | **已修(2026-11-23)**:driver 在真实迁移模式下为每层分配全局尺寸 `resident_mask`;P2 写入按局部 id 空间越界守门(全局 id 超出 bank 局部空间时跳过并告警,不再 AttributeError/IndexError) | 越界跳过意味着非线性放置的设备索引仍停留在线性基线——彻底解决依赖 #5 全局 id 路由 |
-| 3 | spare 容量(bank 尾槽) | **已整体移除**:内核对 count=0 组输出 NaN 中间结果(与权重内容无关)+ spare 进 parameter shape 曾致启动挂死(8b5f75981) | 真实迁移需内核支持零计数组,或恢复"合法占位 ID + spare_indices"方案(79450ab65)且不进 parameter shape |
+| 3 | spare 容量(bank 尾槽) | **已恢复(2026-11-28,`95700d8b7`)**:build_full_ffn_bank 支持 spare 尾槽(-1 哨兵→first_live 字节副本,79450ab65 方案);GS32ExpertWeights 记录 spare_indices;log2phy 升级为 rank 感知轮转(多副本分流);窗口散射改 index_add_(多副本聚合)。开关:`R_vq2/R_mx4 > 0` 自动启用;R=0 保持 swap-only(零行为变化)。内核问题已澄清:count=0 组无问题,根因是 -1 哨兵破坏路由元数据递增不变量 | 首次启用需真机验证 fill/evict + 对话正确性 |
 | 4 | w2 类型映射 | **已修(2026-11-25 bring-up)**:类型表 per-projection + per-layer(该权重 43 层有 43 个不同 (w13,w2) 集合),ground truth 取自加载 inventory(`layer.vq2a8_quant_types`,bank 即按它打包),experts.json 仅兜底;placement mirror 改为单槽索引 + 槽位类型对模型,字节不兼容 move 在 prepare 阶段被确定性过滤 | **planner 已类型感知(2026-11-27,`d266eddf2`)**:swap/fill 候选先过槽位类型对,不再浪费 K 预算在被拒对上;cost 估计仍用 layer0 全局近似(仅决策质量) |
 | 5 | dispatcher 非线性路由 | **bring-up 形态已接线(2026-11-25)**:复用 v1 `log2phy` 钩子——driver 在 D 侧每个 MoE 模块挂共享恒等张量,迁移周期完全落位后(pending==0 且离开 migrate 相)按存活 mirror 重建值,`topk_ids=log2phy[topk_ids]` 把迁移专家的 token 重定址到新 (rank,slot);图捕获安全(值更新);P 侧无 driver 保持线性 | 待 8 卡 PD 实测对话正确性;combine 侧 expert_map 语义未动(assist 驱动,观察项) |
 | 6 | 快环 `SplitTable` 查表插入 routed_experts 路由后 | 算法与单测完成,管线插入待接 | 依赖 #1/#5 |
@@ -639,3 +641,69 @@ PYTHONPATH=... /usr/bin/python3 -m pytest tests/ut/quantization/test_vq2a8_gs32_
 **性能数据基础(待分析)**:三组同负载(GSM8K 64 条)同口径、双侧完整、均在"迁移真实发生 + 服务健康"状态下采集——可做 ①off↔EPLB 开销对比(记账+搬运成本)、②dynamic↔uniform 混精感知差异两维分析。off 基线 TPOT 27.9ms(59s/64 条)。
 
 **剩余边界**(非阻塞,见 §11):#3 spare 容量(R=0 swap-only 规避中)、#5 深化(combine expert_map)、#6 快环 SplitTable、#7 dispatch validity、UNSAFE 门摘除(输出正确性已验,摘门需 #3/#5 完成以支持非 swap 场景)。
+
+---
+
+## 13. 双模迁移:swap(R=0)+ 冗余复制(R>0)
+
+> 提交 `95700d8b7`(2026-11-28)。复用 `EPLB_OPTIONS` 的 `R_vq2`/`R_mx4` 作为模式开关——R=0 保持当前 swap-only 行为(零变化),R>0 启用冗余专家复制(fill/evict + swap 共存)。
+
+### 13.1 开关用法
+
+```bash
+# swap-only(当前默认, 行为不变):
+EPLB_OPTIONS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+
+# 冗余复制模式(每 rank N 个 vq2 spare + M 个 mxfp4 spare):
+EPLB_OPTIONS='{"K":8,"R_vq2":4,"R_mx4":2,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+```
+
+R 值含义:**每种量化类型的全局冗余专家数**(除以 ep_size 得每 rank spare 槽数)。如 `R_vq2=4, ep=4` → 每 rank 1 个 vq2 spare 槽。
+
+### 13.2 四层改动
+
+| 层 | 文件 | 改动 |
+| --- | --- | --- |
+| **Bank 布局** | `vq2a8_gs32_full_ffn_layout.py` | `build_full_ffn_bank` 支持尾追 spare(-1 哨兵):打包为 first_live 字节副本(安全占位),导出 `spare_indices` frozenset;`validate` 允许尾部 -1 |
+| **GS32 算子层** | `vq2a8_gs32.py` | `GS32ExpertWeights` 记录 `full_ffn_spare_indices`;expert_ids 已带安全占位(内核路由元数据合法) |
+| **log2phy 路由** | `eplb_mp_driver.py` | `_rebuild_routing_remap` 升级:单副本=双射(不变),多副本=**rank 感知轮转** `(rank + expert) % count`(DeepInfer 公式)——各 rank 取不同物理槽,token 分摊到副本 |
+| **窗口散射** | `eplb_mp_driver.py` | `index_copy_` → `index_add_`:同一逻辑专家的多副本行数**求和聚合**到该专家的全局负载 |
+
+### 13.3 两种 move 的执行(共用现有链)
+
+```
+swap(R=0 或 R>0 都会产生):
+  prepare → P2P 双向(热走冷来) → install → log2phy 更新
+
+fill(R>0 才有):
+  prepare → P2P 单向(主副本→spare 槽) → install(写 spare 字节) → log2phy 增加 1 个映射
+
+evict(R>0 撤回副本):
+  prepare(无 P2P) → mirror 清除 → log2phy 减少 1 个映射
+```
+
+ReplicaAllocator(Stage A)在 `cycle % replica_replan_every == 0` 时基于负载贪心分配/撤回副本;TCSB(Stage B)继续处理 swap。两种 move 混入同一 units 序列,共用 P2P + staging + drain 执行链。
+
+### 13.4 内核问题澄清
+
+**GS32 算子本身支持 count=0 组**——79450ab65 提交信息明确:"not count=0 per se (normal batches already produce many count=0 groups without issues)"。真正的问题是 spare 槽填 -1 哨兵破坏了路由元数据的递增不变量。修复方案(已恢复):spare 槽填 first_live 专家 ID 作为安全占位,位置用 `spare_indices` frozenset 跟踪。
+
+### 13.5 与 swap-only 的行为差异
+
+| | R=0(swap-only) | R>0(replica) |
+| --- | --- | --- |
+| bank 槽数 | = 逻辑数/ep(精确) | = (逻辑+冗余)/ep(spare 尾槽) |
+| 权重显存 | 精确占用 | 多 R/ep 个槽(~0.7G/副本) |
+| log2phy | 双射(1→1) | 轮转表(1→N) |
+| 热点处理 | 交换到冷槽(数量不变) | **复制到 spare**(可有多副本) |
+| token 分流 | 无 | rank 感知轮转(热点吞吐 × 副本数) |
+| 负载聚合 | 每槽独立 | 多副本 index_add_ 求和 |
+| 收益上限 | rank 均衡(max/mean 约束) | 突破单专家物理上限 |
+
+### 13.6 真机验证清单(待执行)
+
+1. `R_vq2=4` 起服(带 `EPLB_MIGRATE=1 EPLB_MIGRATE_UNSAFE=1`)→ 32 条触发负载
+2. 预期日志同时出现 `fill` 和 `swap` 两种 move;
+3. fill 后 mirror 有多副本 → log2phy 轮转生效 → 迁移后 verify_conv 正确性门;
+4. 对比 R=0/R>0 的 TPOT(副本分担热点的收益 vs 多一份权重的内存开销);
+5. 撤回(evict)验证:降低某专家负载 → 下一周期 ReplicaAllocator 撤回副本 → spare 恢复占位。
