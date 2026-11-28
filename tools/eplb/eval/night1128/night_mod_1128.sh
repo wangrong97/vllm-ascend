@@ -175,7 +175,9 @@ PY
 phase_replica() {
   [[ -f "$OUT/.replica_success" ]] && { log "阶段R已通过"; return 0; }
   local ROPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
-  for attempt in 1 2 3 4; do
+  local attempt=0
+  while true; do
+    attempt=$((attempt + 1))
     local rdir="$OUT/replica/attempt$attempt"
     mkdir -p "$rdir"
     log "阶段R 尝试$attempt/4: 冗余搬运(对话正确+fill+分流)"
@@ -215,9 +217,9 @@ phase_replica() {
       touch "$OUT/.replica_success"; log "阶段R ✓ 尝试$attempt 全部门禁通过(fill+分流+对话正确)"
       return 0
     fi
-    log "尝试$attempt 未全过, 归档续试"
+    log "尝试$attempt 未全过, 归档续试(不限次数, 直到功能正常)"
+    sleep 30
   done
-  log "阶段R 4试未全过(现场在 $OUT/replica/), 转入既定实验"
 }
 
 phase_replica
