@@ -17,7 +17,33 @@ sleep $((target-now))
 
 for round in 1 2 3; do
   echo "[guardian][$(date '+%F %T')] round $round: starting supervisor" >> "$OUT/supervisor.log"
-  bash "$SUP"
+  bash "$SUP" &
+  SUP_PID=$!
+  # 20min 停滞看门狗: supervisor 活着但 supervisor.log 20 分钟无任何新行
+  # (长压测有 5min 心跳续活) → 判定卡死, 杀树重启(断点续跑幂等)
+  stale_s=0
+  last_size=$(stat -c %s "$OUT/supervisor.log" 2>/dev/null || echo 0)
+  while kill -0 "$SUP_PID" 2>/dev/null; do
+    sleep 60
+    cur_size=$(stat -c %s "$OUT/supervisor.log" 2>/dev/null || echo 0)
+    if [[ "$cur_size" == "$last_size" ]]; then
+      stale_s=$((stale_s + 60))
+    else
+      stale_s=0; last_size=$cur_size
+    fi
+    if (( stale_s >= 1200 )); then
+      echo "[guardian][$(date '+%F %T')] supervisor 停滞 ${stale_s}s, 判定卡死, 杀树重启" >> "$OUT/supervisor.log"
+      kill -9 "$SUP_PID" 2>/dev/null
+      for pat in '[r]un_pd_w2a8' '[l]oad_balance_proxy' '[v]llm.entrypoints' '[f]ixedlen_gsm8k'; do
+        for p in $(ps -eo pid,cmd | grep -E "$pat" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null; done
+      done
+      for p in $(ls /proc | grep -E '^[0-9]+$'); do
+        ls -l "/proc/$p/fd" 2>/dev/null | grep -q davinci && kill -9 "$p" 2>/dev/null
+      done
+      break
+    fi
+  done
+  wait "$SUP_PID" 2>/dev/null
   rc=$?
   echo "[guardian][$(date '+%F %T')] supervisor exited rc=$rc" >> "$OUT/supervisor.log"
   (( rc == 0 )) && break

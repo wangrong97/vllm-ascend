@@ -152,7 +152,30 @@ def main():
                 errors.append({"i": i, "error": f"{type(e).__name__}: {e}"})
 
     t0 = time.perf_counter()
+    done_cnt = [0]
+    _orig_one = one_request
+
+    def counted_one(*a, **kw):
+        r = _orig_one(*a, **kw)
+        done_cnt[0] += 1
+        return r
+
+    globals()["one_request"] = counted_one
     threads = [threading.Thread(target=worker) for _ in range(max(1, args.concurrency))]
+
+    def progress_heartbeat():
+        # Watchdog visibility: one line every 30s (stdout → press.log).
+        # A wedged run goes quiet here and the night supervisor kills it.
+        while any(t.is_alive() for t in threads):
+            time.sleep(30)
+            print(
+                f"[fixedlen] progress {done_cnt[0]}/{len(prompts)} "
+                f"elapsed={time.perf_counter() - t0:.0f}s errors={len(errors)}",
+                flush=True,
+            )
+
+    hb = threading.Thread(target=progress_heartbeat, daemon=True)
+    hb.start()
     for t in threads:
         t.start()
     for t in threads:

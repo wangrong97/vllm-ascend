@@ -50,12 +50,25 @@ wait_hbm() {  # 等 8 卡回基线(≤6.5GB)
   log "警告: HBM 未完全回落, 继续"
 }
 
-run_press() {  # $1 dir $2 tag $3 concurrency
+run_press() {  # $1 dir $2 tag $3 concurrency — 带总超时+心跳(防卡死)
+  local dir=$1 tag=$2 conc=$3
+  # 预估: N×~250tok×40ms/并发, ×1.8 余量 +10min 下限
+  local tmo=$(( N_PROMPTS * 250 * 40 / (conc * 1000) * 18 / 10 + 600 ))
+  (( tmo < 1200 )) && tmo=1200
   python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
     --endpoint http://127.0.0.1:8000 --model dsv --tokenizer "$MODEL" \
     --dataset "$DATASET" \
-    --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency "$3" \
-    --num-prompts "$N_PROMPTS" --out "$1" --tag "$2" >> "$1/press.log" 2>&1
+    --input-tokens "$IN_TOK" --max-tokens "$OUT_TOK" --concurrency "$conc" \
+    --num-prompts "$N_PROMPTS" --out "$dir" --tag "$tag" >> "$dir/press.log" 2>&1 &
+  local cpid=$!
+  local elapsed=0
+  while kill -0 "$cpid" 2>/dev/null; do
+    sleep 30; elapsed=$((elapsed + 30))
+    # 心跳续活 supervisor.log(guardian 20min 停滞检测的进度信号)
+    (( elapsed % 300 == 0 )) && log "press $tag 运行中 ${elapsed}s/${tmo}s"
+    (( elapsed >= tmo )) && { log "press $tag 总超时 ${tmo}s, 击杀"; kill -9 "$cpid" 2>/dev/null; return 124; }
+  done
+  wait "$cpid"; return $?
 }
 
 run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_options(""=off)
