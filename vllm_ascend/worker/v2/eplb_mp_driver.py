@@ -60,8 +60,13 @@ def scatter_local_to_global_cpu(
         # Use index_add_ (not index_copy_) so that when a logical expert has
         # MULTIPLE replica slots, their row counts sum to the total load for
         # that expert (replica mode: R>0).
+        # Size guard: the ring counter tensor has capacity slots (70 with
+        # spares) while the controller's scatter index covers live slots
+        # only (64) — truncate the source to match (spare counts are 0
+        # until a fill installs and traffic reaches them).
         columns = torch.as_tensor(scatter_index, dtype=torch.long)
-        global_cpu.index_add_(2, columns, local_cpu)
+        src = local_cpu[..., : columns.numel()]
+        global_cpu.index_add_(2, columns, src)
 
 
 def scatter_local_to_global(global_window: torch.Tensor, local_window: torch.Tensor, start: int) -> None:
