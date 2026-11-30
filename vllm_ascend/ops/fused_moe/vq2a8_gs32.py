@@ -220,6 +220,14 @@ class GS32ExpertWeights:
             self.full_ffn_logical_slots[self.full_ffn_expert_ids[live_slots]] = torch.tensor(
                 live_slots, dtype=torch.int64, device=self.device
             )
+        # Spare slots' synthetic IDs also need logical_slots entries — the
+        # metadata kernel's ROUND-TRIP check (back_slot == physical) fails
+        # for slot j iff logical_slots[expert_ids[j]] != j. Spare IDs never
+        # receive routed tokens (counts stay 0), so these entries only
+        # satisfy validation without affecting real routing.
+        for spare_slot in self.full_ffn_spare_indices:
+            synthetic_id = int(bank["expert_ids"][spare_slot])
+            self.full_ffn_logical_slots[synthetic_id] = spare_slot
 
     def _apply_full_ffn(self, hidden, group_list, group_type, limit, capturing):
         if limit != self.full_ffn_limit:
