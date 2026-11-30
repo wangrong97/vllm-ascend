@@ -51,6 +51,8 @@ _OPTION_KEYS = frozenset(
         "K",
         "R_vq2",
         "R_mx4",
+        "R_asym_vq2mx4",
+        "R_asym_mx4vq2",
         "n_stage",
         "tau_token",
         "tau_slow",

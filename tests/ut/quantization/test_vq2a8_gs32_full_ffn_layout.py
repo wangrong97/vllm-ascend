@@ -207,7 +207,7 @@ def test_mp_eplb_spare_slots_env_parsing(modules):
     from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32 import _mp_eplb_spare_slots
 
     # off mode / no env -> zero spares (bank byte-identical to legacy)
-    assert _mp_eplb_spare_slots(4) == (0, 0)
+    assert _mp_eplb_spare_slots(4) == (0, 0, 0, 0)
     modules.stub_env = None  # silence linters; monkeypatch below
     import os
 
@@ -215,10 +215,12 @@ def test_mp_eplb_spare_slots_env_parsing(modules):
     try:
         os.environ["MP_EPLB_MODE"] = "dynamic"
         os.environ["MP_EPLB_OPTIONS_JSON"] = '{"R_vq2": 8, "R_mx4": 4}'
-        assert _mp_eplb_spare_slots(4) == (2, 1)   # global budget / ep_size
-        assert _mp_eplb_spare_slots(2) == (4, 2)
+        assert _mp_eplb_spare_slots(4) == (2, 1, 0, 0)   # global budget / ep_size
+        assert _mp_eplb_spare_slots(2) == (4, 2, 0, 0)
+        os.environ["MP_EPLB_OPTIONS_JSON"] = '{"R_vq2": 8, "R_mx4": 4, "R_asym_vq2mx4": 12}'
+        assert _mp_eplb_spare_slots(4) == (2, 1, 3, 0)   # asymmetric included
         os.environ["MP_EPLB_OPTIONS_JSON"] = "not-json"
-        assert _mp_eplb_spare_slots(4) == (0, 0)   # malformed -> safe zero
+        assert _mp_eplb_spare_slots(4) == (0, 0, 0, 0)   # malformed -> safe zero
     finally:
         for k, v in old.items():
             if v is not None:
