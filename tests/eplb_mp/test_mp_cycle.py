@@ -1012,11 +1012,12 @@ class TestRoutingRemapRebuild:
         remap = torch.arange(16, dtype=torch.int64)
         driver = object.__new__(MpEplbDriver)
         driver.runtime = types.SimpleNamespace(controller=controller)
-        driver._routing_remap = remap
+        driver._routing_remaps = {0: remap, 1: remap.clone()}
         driver.ep_size = 2
         driver.ep_rank = 0
         # Same-type swap within rank0: expert 1 (slot1) <-> expert 3 (slot3).
         # The migrator swaps BOTH endpoints (one table call each).
+        controller.placements = {layer: dict(controller.placement) for layer in range(2)}
         controller.placement[0].swap("vq2", 1, 3)   # slot1: 1 -> 3
         controller.placement[0].swap("vq2", 3, 1)   # slot3: 3 -> 1
         driver._rebuild_routing_remap()
@@ -1164,7 +1165,7 @@ class TestReplicaModeSwitch:
         driver.runtime = types.SimpleNamespace(controller=c)
         driver.ep_size = 2
         driver.ep_rank = 0
-        driver._routing_remap = remap
+        driver._routing_remaps = {0: remap, 1: remap.clone()}
         # Expert 0 has a replica on rank 1 (slot 8 which is a spare slot)
         # Fill it via mirror mutation
         spare = c.placement[1].free_slots("vq2")

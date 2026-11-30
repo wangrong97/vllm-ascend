@@ -331,54 +331,46 @@ class MpEplbDriver:
         self._flush_ring()
 
     def _rebuild_routing_remap(self) -> None:
-        """Refresh log2phy (logical -> physical rank*local+slot) from the live
-        placement mirror. In replica mode (R>0) a logical expert may occupy
-        MULTIPLE slots across ranks — the remap then becomes a rank-aware
-        rotation table (DeepInfer formula: (row + rank + expert) % count)
-        so token traffic distributes among replicas. Device value update:
-        graph-stable.
+        """Refresh per-layer log2phy (logical -> physical rank*cap+slot) from
+        the live per-layer placement mirrors.
 
-        Switch semantics: R_vq2=0 and R_mx4=0 -> swap-only bijection
-        (identity until moved); R>0 -> replica rotation table.
+        Per-layer (2026-11-30): each layer has its OWN placement table and
+        its own remap tensor. A fill executed on layer 0 does NOT affect
+        layer 1's routing — each layer independently routes to its own
+        physical slots.
+
+        In replica mode (R>0) a logical expert may occupy MULTIPLE slots
+        across ranks — the remap becomes a rank-aware rotation table
+        (DeepInfer formula) so token traffic distributes among replicas.
         """
-        remap = getattr(self, "_routing_remap", None)
-        if remap is None:
+        remaps = getattr(self, "_routing_remaps", None)
+        if remaps is None:
             return
         controller = self.runtime.controller
-        # PHYSICAL id space is capacity-blocked (path B): rank r owns
-        # [r*capacity, (r+1)*capacity) where capacity = live + spare tail —
-        # this matches the dispatch kernel's active_expert_range arithmetic
-        # and avoids live/spare id collisions across ranks.
-        capacity = len(next(iter(controller.placement.values())).slot_types)
-        # Collect all (expert, physical_slot) pairs, grouping replicas
-        slots_by_expert: dict[int, list[int]] = {}
-        for rank, table in controller.placement.items():
-            for slot, expert in enumerate(table.residents()):
-                if expert is not None:
-                    slots_by_expert.setdefault(expert, []).append(rank * capacity + slot)
-        # Single-replica experts: bijection (same as before)
-        # Multi-replica experts: rotation table — each ep_rank gets a
-        # different physical slot from the replica set, ensuring token
-        # distribution without needing a dynamic per-row lookup.
-        remap.zero_()
-        ep_rank = self.ep_rank
-        multi_slot = {e: v for e, v in slots_by_expert.items() if len(v) > 1}
-        for expert, physicals in slots_by_expert.items():
-            if len(physicals) == 1:
-                remap[expert] = physicals[0]
-            else:
-                # Rank-aware rotation: rank r gets physicals[(r + expert) % len]
-                physicals.sort()
-                remap[expert] = physicals[(ep_rank + expert) % len(physicals)]
-        if multi_slot:
-            # Token-split observability: these experts now receive traffic on
-            # MORE than one physical slot (replica rotation) — the night gate
-            # greps this line to confirm 分流 is genuinely active.
+        any_multi = False
+        for layer_idx, remap in remaps.items():
+            layer_placement = controller._exec_placement(layer_idx)
+            capacity = len(next(iter(layer_placement.values())).slot_types)
+            slots_by_expert: dict[int, list[int]] = {}
+            for rank, table in layer_placement.items():
+                for slot, expert in enumerate(table.residents()):
+                    if expert is not None:
+                        slots_by_expert.setdefault(expert, []).append(rank * capacity + slot)
+            remap.zero_()
+            ep_rank = self.ep_rank
+            multi_slot = {e: v for e, v in slots_by_expert.items() if len(v) > 1}
+            for expert, physicals in slots_by_expert.items():
+                if len(physicals) == 1:
+                    remap[expert] = physicals[0]
+                else:
+                    physicals.sort()
+                    remap[expert] = physicals[(ep_rank + expert) % len(physicals)]
+            if multi_slot:
+                any_multi = True
+        if any_multi:
             logger.warning(
-                "[mp-eplb] replica rotation active: %d expert(s) split across "
-                "multiple slots, e.g. %s",
-                len(multi_slot),
-                {e: v for e, v in sorted(multi_slot.items())[:4]},
+                "[mp-eplb] replica rotation active: multi-slot experts detected "
+                "in at least one layer — token splitting live"
             )
 
     def _drain_device_commits(self) -> None:
@@ -868,22 +860,22 @@ def create_mp_eplb_driver(model_runner):
     # identity-initialized device tensor per model; the driver refreshes
     # its values from the placement mirror after each drained cycle.
     device = next(iter(layers.values())).device
-    # Initial live mapping in the CAPACITY-BLOCKED physical space (path B):
-    # logical e on rank r -> r*capacity + (e % live). With no spares
-    # (capacity == live) this is the identity arange, byte-identical to the
-    # pre-replica form; with spares, rank1's live ids shift past rank0's
-    # spare tail so tokens cannot land on a foreign block.
+    # Per-layer log2phy tensors (2026-11-30): each MoE module gets its OWN
+    # remap. Initially all layers share the same capacity-blocked live
+    # mapping, but after per-layer fills commit, each layer's remap diverges
+    # to reflect that layer's specific replica placement.
     total_experts = runtime.controller.num_experts
     live_n = total_experts // ep_size
-    remap = torch.empty(local_n * ep_size, dtype=torch.int64, device=device)
-    for logical in range(total_experts):
-        remap[logical] = (logical // live_n) * local_n + (logical % live_n)
-    for module in routed_modules:
+    driver._routing_remaps = {}
+    for mi, module in enumerate(routed_modules):
+        remap = torch.empty(local_n * ep_size, dtype=torch.int64, device=device)
+        for logical in range(total_experts):
+            remap[logical] = (logical // live_n) * local_n + (logical % live_n)
         module.log2phy = remap
-    driver._routing_remap = remap
+        driver._routing_remaps[mi] = remap
     logger.warning(
-        "[mp-eplb] routing remap armed: log2phy attached to %d MoE module(s) "
-        "(capacity-blocked live mapping until the first migrated cycle commits)",
+        "[mp-eplb] routing remap armed: per-layer log2phy attached to %d MoE "
+        "module(s) (capacity-blocked live mapping until fills commit)",
         len(routed_modules),
     )
     return driver
