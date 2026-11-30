@@ -255,6 +255,7 @@ class _RingFlushState:
         assert num_steps >= 1 and len(windows) >= 2
         self.counters = counters
         self.windows = windows
+        self.num_windows = len(windows)
         self.num_steps = num_steps
         self.index = 0
         self.active = 0
@@ -269,6 +270,10 @@ class _RingFlushState:
         accumulate via in-graph add_); only the window-boundary step does
         snapshot+zero. The returned tensor is the ACTIVE window buffer to
         write the accumulated snapshot into.
+
+        Triple+ buffering: with 3+ windows the async worker has 2 extra
+        heat windows of slack — one slow gloo all_reduce no longer causes
+        the next boundary to drop its accounting window.
         """
         self.index += 1
         if self.index >= self.num_steps:
@@ -276,7 +281,7 @@ class _RingFlushState:
             self.window = self.windows[self.active]
             self.row = 0  # accumulate mode: write into row 0 of the window
             shipped_id = self.active
-            self.active = 1 - self.active
+            self.active = (self.active + 1) % self.num_windows
             self.shipped_id = shipped_id
             return self.window
         return None
@@ -645,11 +650,15 @@ def create_mp_eplb_driver(model_runner):
     # window skewed per-rank planning -> duplicate swap staging).
     device = first.device
     counters = torch.zeros(len(layers), local_n, dtype=torch.int64, device=device)
-    # Accumulate mode (Level-1): window is [1, layers, local_n] — one
-    # ACCUMULATED snapshot per boundary (not per-step ring rows).
+    # Triple buffering (ring 2026-11-30): the async worker (D2H + gloo
+    # all_reduce + controller feed) can take longer than one heat window,
+    # causing double-buffer drops that starve the controller of steps and
+    # stall PHASE_MIGRATE mid-cycle. Three buffers give two extra heat
+    # windows of slack. Window shape: [1, layers, local_n] (Level-1
+    # accumulate: one snapshot per boundary).
     window_pair = tuple(
         torch.zeros(1, len(layers), local_n, dtype=torch.int64, device=device)
-        for _ in (0, 1)
+        for _ in range(3)
     )
 
     # Inject load accounting into every expert layer (op2 GS32 has no switch).

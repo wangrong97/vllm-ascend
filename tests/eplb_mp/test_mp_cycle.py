@@ -538,7 +538,7 @@ class TestDriverRingFlush:
         counters = torch.zeros(num_layers, 4, dtype=torch.int64)
         heat = controller._heat_steps()  # == num_layers (<= 64)
         window_pair = tuple(
-            torch.zeros(heat, num_layers, 4, dtype=torch.int64) for _ in range(2)
+            torch.zeros(heat, num_layers, 4, dtype=torch.int64) for _ in range(3)
         )
         runtime = types.SimpleNamespace(controller=controller)
         driver = MpEplbDriver(
@@ -551,7 +551,8 @@ class TestDriverRingFlush:
 
     def test_ring_steps_write_rows_and_ship_at_boundary(self):
         driver, counters, windows, worker, heat = self._driver()
-        for step in range(2 * heat):
+        num_boundaries = len(windows)  # fill ALL buffers
+        for step in range(num_boundaries * heat):
             counters.fill_(step + 1)  # stand-in for the in-graph accumulation
             driver.flush()
             if (step + 1) % heat == 0:
@@ -560,14 +561,15 @@ class TestDriverRingFlush:
             else:
                 # Non-boundary: counters keep accumulating (Level-1 mode)
                 assert counters.sum().item() > 0
-        # Accumulate mode: window[0] holds the final accumulated snapshot.
+        # Accumulate mode: each window holds its boundary's accumulated snapshot.
         for window_index, window in enumerate(windows):
             w = window.tolist()
             expected = (window_index + 1) * heat  # sum of step values
             assert all(v == expected for layer_row in w[0] for v in layer_row)
-        # Two boundaries shipped, buffer ids alternate, nothing dropped.
-        assert [buffer_id for buffer_id, _ in worker.windows] == [0, 1]
-        assert worker.windows[0][1] is windows[0] and worker.windows[1][1] is windows[1]
+        # All boundaries shipped with rotating buffer ids, nothing dropped.
+        assert [buffer_id for buffer_id, _ in worker.windows] == list(range(len(windows)))
+        for i, (_, w) in enumerate(worker.windows):
+            assert w is windows[i]
 
     def test_ring_boundary_drop_when_window_busy(self):
         driver, counters, windows, worker, heat = self._driver()
