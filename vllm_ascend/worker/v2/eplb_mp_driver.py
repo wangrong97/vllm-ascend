@@ -204,14 +204,12 @@ class _AsyncFlushWorker:
                 if event is not None:
                     stream.wait_event(event)
                 consistency = getattr(self, "_consistency", None)
-                # Optimization B (2026-11-30): skip the gloo all_reduce when
-                # the controller is NOT in PHASE_MIGRATE. During HEAT, the
-                # controller only needs local accounting to advance steps —
-                # the cross-rank global view is only needed for migration
-                # coordination. This halves the all_reduce calls and
-                # eliminates the primary source of window drops.
-                controller_phase = getattr(self.runtime.controller, "phase", "heat")
-                if consistency is not None and controller_phase == "migrate":
+                # NOTE: optimization B (skip HEAT-phase all_reduce) was
+                # REVERTED — rank-local loads produce divergent plans across
+                # ranks (DP0: 536 moves, DP1: 563), causing unmatched P2P
+                # and engine hang. The all_reduce during HEAT is REQUIRED
+                # for all ranks to plan identically.
+                if consistency is not None:
                     # Control-plane aggregation (baseline discipline): D2H the
                     # LOCAL window on the private stream, then scatter+reduce
                     # on CPU via gloo — never touches the HCCL communicator
