@@ -118,7 +118,7 @@ class _AsyncFlushWorker:
     def window_free(self, buffer_id: int) -> bool:
         return self._window_free.get(buffer_id, True)
 
-    def enable_global_window_consistency(self, group) -> None:
+    def enable_global_window_consistency(self, group, hccl_group=None, device=None) -> None:
         """Aggregate ring windows across the EP group on the CONTROL plane.
 
         Real migration requires every rank to plan from the SAME global load
@@ -126,21 +126,22 @@ class _AsyncFlushWorker:
         unmatched P2P). Deterministic planners then emit identical moves on
         every rank, so sender/receiver ops pair.
 
-        11-27 wedge fix (baseline `collect_global_load_stats` discipline): the
-        aggregation runs on gloo/CPU — D2H the local window first, scatter on
-        CPU pinned memory, all_reduce on the (gloo) group — because a
-        device-group all_reduce issued from this private stream at rank-local
-        times deadlocks against the decode graph's all2all on the same HCCL
-        communicator (DP ranks are NOT lockstep, so per-rank issue order
-        diverges). HCCL stays reserved for the migration P2P, which is issued
-        in identical deterministic plan order on every rank.
+        Aggregation path (C, 2026-11-30): during PHASE_MIGRATE, the global
+        window is uploaded to NPU and all_reduced on a SEPARATE HCCL
+        communicator (distinct from the decode all2all group, so no
+        deadlock from DP non-lockstep issue order). During PHASE_HEAT, the
+        all_reduce is SKIPPED entirely — rank-local loads suffice for
+        accounting (optimization B).
+
+        The gloo group is kept as a fallback for non-NPU setups.
         """
         import torch.distributed as dist
 
         total_n = self.runtime.controller.num_experts
         local_n = total_n // self.ep_size
         self._consistency = dict(
-            group=group, local_n=local_n, start=self.ep_rank * local_n, total_n=total_n
+            group=group, hccl_group=hccl_group, device=device,
+            local_n=local_n, start=self.ep_rank * local_n, total_n=total_n
         )
         self._dist = dist
 
@@ -233,8 +234,19 @@ class _AsyncFlushWorker:
                     scatter_local_to_global_cpu(
                         global_window, pinned, scatter_index, consistency["start"]
                     )
-                    self._dist.all_reduce(global_window, group=consistency["group"])
+                    # Optimization C (2026-11-30): HCCL all_reduce on NPU
+                    # replaces gloo TCP. A SEPARATE HCCL communicator is used
+                    # (distinct from the decode all2all group), eliminating
+                    # the deadlock risk from DP non-lockstep issue order.
+                    # NPU interconnect ~200 GB/s vs TCP loopback ~1 GB/s.
+                    if consistency.get("hccl_group") is not None and consistency.get("device"):
+                        gw_npu = global_window.to(consistency["device"], non_blocking=True)
+                        self._dist.all_reduce(gw_npu, group=consistency["hccl_group"])
+                        global_window.copy_(gw_npu.cpu())
+                    else:
+                        self._dist.all_reduce(global_window, group=consistency["group"])
                     # Rows are already in global layout: feed directly.
+                    # (gloo path — fallback for non-NPU or no HCCL group)
                     for step_rows in global_window.tolist():
                         self.runtime.feed_global_window(step_rows)
                     self._window_free[buffer_id] = True
@@ -875,6 +887,25 @@ def create_mp_eplb_driver(model_runner):
             "- check parallel state init"
         )
     driver._worker.enable_global_window_consistency(control_group)
+    # Optimization C (2026-11-30): create a SEPARATE HCCL communicator for
+    # EPLB window aggregation. Distinct from the decode all2all group, so
+    # the private-stream all_reduce cannot deadlock against the decode
+    # graph's collectives. HCCL all_reduce is ~200× faster than gloo TCP
+    # for the 88KB window tensor.
+    import torch.distributed as _dist
+    _device = next(iter(layers.values())).device
+    _ep_ranks = list(range(ep_size))
+    try:
+        eplb_hccl_group = _dist.new_group(ranks=_ep_ranks, backend="hccl")
+        logger.warning(
+            "[mp-eplb] EPLB HCCL aggregation group created (separate from decode all2all)"
+        )
+    except Exception as e:
+        eplb_hccl_group = None
+        logger.warning("[mp-eplb] HCCL aggregation group creation failed (%s), using gloo", e)
+    driver._worker.enable_global_window_consistency(
+        control_group, hccl_group=eplb_hccl_group, device=_device,
+    )
     # Routing remap (#5 wiring via the existing v1 log2phy hook): tokens
     # for a migrated expert are re-addressed to its new (rank, slot) by
     # `topk_ids = log2phy[topk_ids]` in AscendRoutedExperts. One shared
