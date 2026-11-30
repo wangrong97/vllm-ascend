@@ -111,7 +111,15 @@ class MigrationExecutor:
         install_hook=None,  # callable(layer, install_plan); P1 bytes -> bank slots
         compat_checker=None,  # callable(layer, move) -> bool; byte geometry gate
     ):
-        self.placement = placement
+        self._placement_src = placement
+        # Per-layer placement accessor: if the controller passed a callable,
+        # each layer gets its own placement table (per-layer architecture);
+        # otherwise all layers share the same dict (legacy).
+        if callable(placement):
+            self._get_placement = placement
+        else:
+            self._get_placement = lambda layer: placement
+        self.placement = placement if not callable(placement) else placement(0)
         self.split_tables = split_tables or {}
         self.comm = comm
         self.device_index_writer = device_index_writer
@@ -319,7 +327,7 @@ class MigrationExecutor:
     def _apply(self, move: ExpertMove) -> None:
         if not getattr(move, "apply_mirror", True):
             return  # all-layer units: mirror mutates once, on the final unit
-        table = self.placement[move.dst_rank]
+        table = self._get_placement(0)[move.dst_rank]
         if move.kind == MOVE_EVICT:
             table.evict(move.quant_type, move.dst_slot, move.expert_id)
             self._split_remove(move.expert_id, move.dst_rank)

@@ -396,7 +396,8 @@ class HCCLCommBackend(CommBackend):
 class MPRuntime:
     """Per-rank bridge: controller <-> GS32ExpertWeights layers."""
 
-    def __init__(self, options, layers, *, ep_size: int, ep_rank: int, quant_types, comm=None):
+    def __init__(self, options, layers, *, ep_size: int, ep_rank: int, quant_types, comm=None,
+                 quant_types_per_layer=None):
         from .controller import MPEplbController
 
         first = next(iter(layers.values()))
@@ -405,9 +406,6 @@ class MPRuntime:
         # first.num_experts includes spare tail slots (e.g., 70 with R>0 on
         # EP4); the controller must see the LIVE count (64) so its placement
         # table lives at [0,64) and appends spares at [64, 64+spares).
-        # Using the capacity double-counts spares: table grows to 76 and
-        # the planner proposes dst_slot=70+ which the bank (70 slots)
-        # correctly rejects as out-of-bounds.
         spare_per_rank = sum(v // ep_size for v in options.replica_slots.values())
         logical_total = (first.num_experts - spare_per_rank) * ep_size
         self.controller = MPEplbController(
@@ -418,6 +416,7 @@ class MPRuntime:
             quant_types=quant_types,
             num_layers=len(layers),
             comm=comm,
+            quant_types_per_layer=quant_types_per_layer,
         )
         self.controller.executor.device_index_writer = self._sync_device_indexes
         # Local-slot -> global-expert mapping per layer (identical across

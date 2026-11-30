@@ -641,6 +641,14 @@ def create_mp_eplb_driver(model_runner):
     model_cfg = model_runner.model_config
     quant_types = _global_quant_types(model_cfg.model, local_n * ep_size)
 
+    # Per-layer quant_types from the loaded modules' ground-truth types.
+    # Each layer's BankSlotTable is built with ITS OWN type map, enabling
+    # per-layer hot expert selection and correct type matching for fills.
+    quant_types_per_layer = {
+        layer_idx: table for layer_idx, table in module_quant_types.items()
+        if table is not None and all(proj in table for proj in ("w13", "w2"))
+    } if module_quant_types else None
+
     # Flush form (Level-1 accumulate, the only form): one shared counter
     # tensor whose rows are handed to the layers as views (in-graph add_
     # targets stay stable) plus a double window buffer. Counters accumulate
@@ -676,6 +684,7 @@ def create_mp_eplb_driver(model_runner):
         ep_rank=ep_rank,
         quant_types=quant_types,
         comm=None,
+        quant_types_per_layer=quant_types_per_layer,
     )
     runtime.controller.bind_geometry(
         hidden=model_cfg.hf_config.hidden_size,

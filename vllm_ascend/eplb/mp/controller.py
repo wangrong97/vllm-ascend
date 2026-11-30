@@ -63,6 +63,7 @@ class MPEplbController:
         layer_load_hook=None,
         comm=None,
         cost_table: CostTable | None = None,
+        quant_types_per_layer: dict[int, dict[str, dict[int, str]]] | None = None,
     ):
         self.options = options
         self.enabled = options.enabled
@@ -77,17 +78,36 @@ class MPEplbController:
         )
 
         spare = {q: options.replica_slots[q] // ep_size for q in options.replica_slots}
-        self.placement: dict[int, BankSlotTable] = {}
-        for rank in range(ep_size):
-            self.placement[rank] = build_linear_baseline(
-                num_experts, ep_size, rank, quant_types, spare
-            )
+        self.quant_types_per_layer = quant_types_per_layer
+        if quant_types_per_layer is not None:
+            # Per-layer independent placement (2026-11-30): each layer gets
+            # its own BankSlotTable built from THAT layer's real types. This
+            # enables per-layer hot expert selection and correct type
+            # matching for replica fills (no more layer-0 representative).
+            self.quant_types_per_layer = quant_types_per_layer
+            self.placements: dict[int, dict[int, BankSlotTable]] = {}
+            for layer in range(num_layers):
+                self.placements[layer] = {}
+                for rank in range(ep_size):
+                    self.placements[layer][rank] = build_linear_baseline(
+                        num_experts, ep_size, rank,
+                        quant_types_per_layer[layer], spare,
+                    )
+            # Backward compat: layer 0's placement for legacy accessors
+            self.placement = self.placements[0]
+        else:
+            self.quant_types_per_layer = None
+            self.placement: dict[int, BankSlotTable] = {}
+            for rank in range(ep_size):
+                self.placement[rank] = build_linear_baseline(
+                    num_experts, ep_size, rank, quant_types, spare
+                )
         self.split_tables = {
             layer: SplitTable(num_experts, self._capacity(), ep_size, options)
             for layer in range(num_layers)
         }
         self.executor = MigrationExecutor(
-            self.placement, self.split_tables, comm or InMemoryCommBackend()
+            self._get_placement_for, self.split_tables, comm or InMemoryCommBackend()
         )
         self.replica_allocator = ReplicaAllocator(options, self.cost_table)
         self.tcsb = TCSBPlanner(options, self.cost_table)
@@ -114,10 +134,21 @@ class MPEplbController:
         self.last_expected_cost: list[float] = []
         self._layer_load_hook = layer_load_hook
 
+    def _exec_placement(self, layer: int) -> dict[int, BankSlotTable]:
+        """Placement tables for the executor — per-layer or shared fallback."""
+        if self.quant_types_per_layer is not None:
+            return self.placements[layer]
+        return self.placement
+
+    def _get_placement_for(self, layer: int = 0) -> dict[int, BankSlotTable]:
+        """Callable accessor for the MigrationExecutor."""
+        return self._exec_placement(layer)
+
     # -- construction helpers -------------------------------------------------
 
     def _capacity(self) -> int:
-        per_type = [len(t.slots[("w13", q)]) for t in self.placement.values() for q in ("vq2", "mxfp4")]
+        tables = self.placements[0].values() if self.quant_types_per_layer is not None else self.placement.values()
+        per_type = [len(t.slots[("w13", q)]) for t in tables for q in ("vq2", "mxfp4")]
         return max(1, max(per_type)) if per_type else 1
 
     def _default_byte_budget(self) -> int:
@@ -128,8 +159,9 @@ class MPEplbController:
         """
         if self._nbytes_fn is None:
             return 0
+        tables = self.placements[0].values() if self.quant_types_per_layer is not None else self.placement.values()
         budgets = []
-        for table in self.placement.values():
+        for table in tables:
             active = table.bytes_used(self._nbytes)
             spare = sum(
                 len(table.free_slots(q)) * self._spare_bytes_by_type[q] for q in ("vq2", "mxfp4")
@@ -249,49 +281,95 @@ class MPEplbController:
     def _run_planning(self) -> None:
         import copy
 
-        loads: dict[int, float] = {}
-        unit_costs: dict[int, float] = {}
-        for expert in range(self.num_experts):
-            total = sum(self._window_rows[expert].values())
-            launches = max(1, self._window_launches[expert])
-            loads[expert] = float(total)
-            qtype = self._quant_of(expert) or "vq2"
-            unit_costs[expert] = amortized_unit_cost(qtype, total, launches, self.cost_table)
-
-        # Level-1 accumulate mode compensation: when the window is an
-        # ACCUMULATED snapshot (one record_step call per window instead of
-        # per-step), launches[e] is artificially 1. Use heat_steps as the
-        # lower bound so amortized_unit_cost gets a sane denominator.
         heat = self._heat_steps()
+        # Level-1 accumulate mode compensation.
         for expert in self._window_launches:
             if self._window_launches[expert] == 1 and self._window_rows.get(expert):
                 self._window_launches[expert] = heat
 
-        working = {r: copy.deepcopy(t) for r, t in self.placement.items()}
         excluded: set[int] = set()  # hash layers are filtered by the caller (C5)
-        if self.cycle_count % self.options.replica_replan_every == 0:
-            moves_a, self.replica_alloc, self.revoke_history = self.replica_allocator.allocate(
-                working, loads, self._nbytes, self.byte_budget, excluded,
-                self.replica_alloc, self.revoke_history,
-            )
-        else:
-            moves_a = []
-        plan = self.tcsb.plan(working, loads, unit_costs, self._nbytes, self.byte_budget)
-        all_moves = moves_a + plan.moves
-        self.last_expected_cost = plan.expected_cost
+        all_layer_moves: dict[int, list] = {}  # layer → moves
+        agg_moves_count = 0
 
-        # Every move applies to EVERY layer (the placement mirror and the
-        # routing map are model-wide; a move executed on one layer only would
-        # leave the other layers' banks contradicting the mirror). Units are
-        # interleaved so each migrate step still transfers one layer's bundle.
-        self._plan_units = []
-        last_layer = self.num_layers - 1
-        for move in all_moves:
+        if self.quant_types_per_layer is not None:
+            # ===== Per-layer planning (2026-11-30) =====
+            # Each layer independently selects its own hot experts and
+            # proposes its own fills using THAT layer's type table.
             for layer in range(self.num_layers):
-                if layer < last_layer:
-                    # ExpertMove is frozen: shadow with a mutable carrier so
-                    # the executor skips the (shared) mirror until the final
-                    # unit of this move.
+                if layer in excluded:
+                    continue
+                # Per-layer loads from _window_rows[expert][layer]
+                layer_loads: dict[int, float] = {}
+                layer_unit_costs: dict[int, float] = {}
+                for expert in range(self.num_experts):
+                    layer_val = self._window_rows.get(expert, {}).get(layer, 0)
+                    if layer_val <= 0:
+                        continue
+                    layer_loads[expert] = float(layer_val)
+                    qtype = self._quant_of(expert) or "vq2"
+                    layer_unit_costs[expert] = amortized_unit_cost(
+                        qtype, layer_val, heat, self.cost_table
+                    )
+                if not layer_loads:
+                    all_layer_moves[layer] = []
+                    continue
+
+                layer_placement = {
+                    r: copy.deepcopy(t) for r, t in self.placements[layer].items()
+                }
+                layer_moves = []
+                if self.cycle_count % self.options.replica_replan_every == 0:
+                    l_moves, self.replica_alloc, self.revoke_history = \
+                        self.replica_allocator.allocate(
+                            layer_placement, layer_loads, self._nbytes,
+                            self.byte_budget, excluded,
+                            self.replica_alloc, self.revoke_history,
+                        )
+                    layer_moves.extend(l_moves)
+                l_plan = self.tcsb.plan(
+                    layer_placement, layer_loads, layer_unit_costs,
+                    self._nbytes, self.byte_budget,
+                )
+                layer_moves.extend(l_plan.moves)
+                all_layer_moves[layer] = layer_moves
+                agg_moves_count += len(layer_moves)
+
+                # Update the per-layer placement with the proposals
+                self.placements[layer] = layer_placement
+        else:
+            # Legacy: shared planning (single placement, aggregated loads)
+            loads: dict[int, float] = {}
+            unit_costs: dict[int, float] = {}
+            for expert in range(self.num_experts):
+                total = sum(self._window_rows[expert].values())
+                launches = max(1, self._window_launches[expert])
+                loads[expert] = float(total)
+                qtype = self._quant_of(expert) or "vq2"
+                unit_costs[expert] = amortized_unit_cost(qtype, total, launches, self.cost_table)
+            working = {r: copy.deepcopy(t) for r, t in self.placement.items()}
+            if self.cycle_count % self.options.replica_replan_every == 0:
+                moves_a, self.replica_alloc, self.revoke_history = self.replica_allocator.allocate(
+                    working, loads, self._nbytes, self.byte_budget, excluded,
+                    self.replica_alloc, self.revoke_history,
+                )
+            else:
+                moves_a = []
+            plan = self.tcsb.plan(working, loads, unit_costs, self._nbytes, self.byte_budget)
+            all_moves = moves_a + plan.moves
+            self.last_expected_cost = plan.expected_cost
+            for layer in range(self.num_layers):
+                all_layer_moves[layer] = list(all_moves)
+            agg_moves_count = len(all_moves)
+
+        # Build per-layer plan units: each layer's OWN moves (not shared)
+        self._plan_units = []
+        for layer in range(self.num_layers):
+            layer_moves = all_layer_moves.get(layer, [])
+            if not layer_moves:
+                continue
+            last_layer = self.num_layers - 1
+            for mi, move in enumerate(layer_moves):
+                if mi < len(layer_moves) - 1:
                     carrier = _MoveCarrier(move)
                     self._plan_units.append((layer, [carrier]))
                 else:
@@ -300,24 +378,28 @@ class MPEplbController:
             layer: [m for (l, ms) in self._plan_units if l == layer for m in ms]
             for layer in range(self.num_layers)
         }
-        self._migrate_layer = 0  # unit cursor
+        self._migrate_layer = 0
         self._migrate_units_total = len(self._plan_units)
         self.phase = PHASE_MIGRATE
-        # Observability for the slow ring: load skew + plan outcome per cycle.
-        nonzero = {e: v for e, v in loads.items() if v > 0}
-        if nonzero:
-            top = sorted(nonzero.items(), key=lambda kv: -kv[1])[:5]
-            total_load = sum(loads.values())
+
+        # Observability: aggregate stats for the cycle log
+        total_moves = sum(len(v) for v in all_layer_moves.values())
+        total_load = sum(
+            sum(self._window_rows.get(e, {}).values()) for e in range(self.num_experts)
+        )
+        if total_load > 0:
             rank_loads = [0.0] * self.ep_size
-            for expert, v in nonzero.items():
-                rank_loads[expert // (self.num_experts // self.ep_size)] += v
+            live_per_rank = self.num_experts // self.ep_size
+            for expert in range(self.num_experts):
+                v = sum(self._window_rows.get(expert, {}).values())
+                rank_loads[expert // live_per_rank] += v
             logger.info(
-                "[mp-eplb] cycle=%d planned: experts_active=%d/%d total_rows=%.0f "
-                "rank_loads=%s top5_experts=%s moves=%d expected_cost=%s",
-                self.cycle_count, len(nonzero), self.num_experts, total_load,
-                [f"{v:.0f}" for v in rank_loads],
-                [(e, f"{v:.0f}") for e, v in top],
-                len(all_moves), self.last_expected_cost,
+                "[mp-eplb] cycle=%d planned: layers=%d/%d total_rows=%.0f "
+                "rank_loads=%s moves=%d (per-layer) expected_cost=%s",
+                self.cycle_count,
+                sum(1 for v in all_layer_moves.values() if v), self.num_layers,
+                total_load, [f"{v:.0f}" for v in rank_loads],
+                total_moves, self.last_expected_cost,
             )
         else:
             logger.info("[mp-eplb] cycle=%d planned: empty window (no load observed)", self.cycle_count)
