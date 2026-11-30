@@ -427,12 +427,8 @@ def _extend_moe_config_with_mp_eplb_spares(args, kwargs) -> None:
             spares = sum(_mp_eplb_spare_slots(ep_size))
             if spares:
                 cfg.num_local_experts = num_local + spares
-                # Physical expert space = logical + GLOBAL spare budget (the
-                # baseline's own mechanism): npu_moe_init_routing validates
-                # expert_end <= expert_num where the per-rank active range is
-                # [rank*capacity, +capacity) — capacity-blocked physical ids.
-                # The kernel field wants the GLOBAL total (per-rank spares x
-                # ep_size), not the per-rank count.
+                # Physical expert space = logical + GLOBAL spare budget.
+                # The kernel field wants the GLOBAL total.
                 cfg.global_redundant_expert_num = spares * ep_size
 
 

@@ -20,6 +20,12 @@ FP32_ONE_BITS = 0x3F800000
 # BankSlotTable.create's tail order; see build_full_ffn_bank.
 VQ2_SPARE_SENTINEL = -1
 MXFP4_SPARE_SENTINEL = -2
+# Asymmetric spare sentinels (P2, 2026-11-30): w13/w2 projections have
+# DIFFERENT quant types — needed for ~25% of layers where hot experts
+# are (vq2, mxfp4). The bank builder sizes each projection region
+# independently to match.
+VQ2_MXFP4_SPARE_SENTINEL = -3  # (w13=vq2, w2=mxfp4)
+MXFP4_VQ2_SPARE_SENTINEL = -4  # (w13=mxfp4, w2=vq2) — rare, 0% observed
 BITMAP_WORD_BITS = 32
 SWIGLU_CLIP_LIMIT = 10.0
 
@@ -142,11 +148,18 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
         for i, e in enumerate(experts)
     )
 
-    def slot_type_of(expert, kind_types):
+    def slot_type_of(expert, kind_types, kind=""):
+        """Type of a slot's projection, handling symmetric AND asymmetric
+        spare sentinels. For asymmetric sentinels (-3/-4), the returned
+        type depends on WHICH projection is being queried."""
         if expert == VQ2_SPARE_SENTINEL:
             return "vq2"
         if expert == MXFP4_SPARE_SENTINEL:
             return "mxfp4"
+        if expert == VQ2_MXFP4_SPARE_SENTINEL:
+            return "vq2" if kind == "gate_up" else "mxfp4"
+        if expert == MXFP4_VQ2_SPARE_SENTINEL:
+            return "mxfp4" if kind == "gate_up" else "vq2"
         return kind_types[expert]
 
     bank = {"expert_ids": routed_ids, "spare_indices": spare_indices, "fields": {}}
@@ -162,13 +175,13 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
         for expert in experts:
             offsets.append(
                 offsets[-1]
-                + rows * columns // (2 if slot_type_of(expert, quant_types) == "mxfp4" else 4)
+                + rows * columns // (2 if slot_type_of(expert, quant_types, kind) == "mxfp4" else 4)
             )
         table_bytes = rows * columns // SCALE_GROUP
         weight = torch.empty(offsets[-1], dtype=torch.uint8, device=device)
         table = torch.empty(len(experts) * table_bytes, dtype=torch.uint8, device=device)
         row_scale = torch.full((len(experts), rows), FP32_ONE_BITS, dtype=torch.int64, device=device)
-        flags = tuple(slot_type_of(expert, quant_types) == "mxfp4" for expert in experts)
+        flags = tuple(slot_type_of(expert, quant_types, kind) == "mxfp4" for expert in experts)
         # Donor per type = first live expert of that type, as its TYPED
         # parameter slot (the per-type loading arrays are NOT bank-indexed).
         donor_param_slot = {
@@ -187,7 +200,7 @@ def build_full_ffn_bank(layer, layer_spec, *, swiglu_limit):
                 # NO live expert of that type has no donor parameters — pack
                 # zero placeholders of the correct width (the byte-compat
                 # gate still validates the install type).
-                quant_type = slot_type_of(expert, quant_types)
+                quant_type = slot_type_of(expert, quant_types, kind)
                 source_slot = donor_param_slot[quant_type]
             else:
                 quant_type = quant_types[expert]

@@ -15,14 +15,13 @@ from ..registry import register_scheme
 from .vq2a8_gs32_ep import gs32_expert_placement
 
 
-def _mp_eplb_spare_slots(ep_size: int) -> tuple[int, int]:
+def _mp_eplb_spare_slots(ep_size: int) -> tuple[int, int, int, int]:
     """Per-rank typed spare budget for replica mode, from the driver's env.
 
     Reads the SAME source the driver reads (MP_EPLB_MODE /
-    MP_EPLB_OPTIONS_JSON, set by the serve scripts only when EPLB is on):
-    R_vq2 / R_mx4 are GLOBAL per-type replica counts, divided by ep_size.
-    Returns (vq2_spares, mxfp4_spares) per rank; (0, 0) in off mode — the
-    bank build is then byte-identical to the pre-replica form.
+    MP_EPLB_OPTIONS_JSON): R_vq2 / R_mx4 / R_asym_vq2mx4 / R_asym_mx4vq2
+    are GLOBAL per-type replica counts, divided by ep_size.
+    Returns (vq2, mxfp4, vq2mx4, mx4vq2) spares per rank; all 0 in off mode.
     """
     import json
     import os
@@ -30,15 +29,17 @@ def _mp_eplb_spare_slots(ep_size: int) -> tuple[int, int]:
     if ep_size < 1 or not os.environ.get("MP_EPLB_MODE", "off").strip().lower() in (
         "dynamic", "static",
     ):
-        return (0, 0)
+        return (0, 0, 0, 0)
     raw = os.environ.get("MP_EPLB_OPTIONS_JSON", "").strip() or "{}"
     try:
         options = json.loads(raw)
     except ValueError:
-        return (0, 0)
+        return (0, 0, 0, 0)
     r_vq2 = int(options.get("R_vq2", 0) or 0)
     r_mx4 = int(options.get("R_mx4", 0) or 0)
-    return (r_vq2 // ep_size, r_mx4 // ep_size)
+    r_vq2mx4 = int(options.get("R_asym_vq2mx4", 0) or 0)
+    r_mx4vq2 = int(options.get("R_asym_mx4vq2", 0) or 0)
+    return (r_vq2 // ep_size, r_mx4 // ep_size, r_vq2mx4 // ep_size, r_mx4vq2 // ep_size)
 from .vq2a8_gs32_format import (
     GS32_DTYPES,
     GS32_FIELDS,
@@ -194,8 +195,13 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         # device slots. Sentinel order MUST match BankSlotTable.create:
         # live prefix, then vq2 block, then mxfp4 block. Without the env
         # (off mode) spares = 0 and the bank is byte-identical to before.
-        spare_vq2, spare_mx4 = _mp_eplb_spare_slots(placement.ep_size)
-        sentinels = (-1,) * spare_vq2 + (-2,) * spare_mx4
+        spare_vq2, spare_mx4, spare_vq2mx4, spare_mx4vq2 = _mp_eplb_spare_slots(placement.ep_size)
+        sentinels = (
+            (-1,) * spare_vq2
+            + (-2,) * spare_mx4
+            + (-3,) * spare_vq2mx4  # (vq2, mxfp4) asymmetric
+            + (-4,) * spare_mx4vq2   # (mxfp4, vq2) asymmetric
+        )
         local_spec = replace(
             self.layer_spec,
             expert_ids=placement.local_ids + sentinels,

@@ -98,6 +98,10 @@ class MPEplbOptions:
     move_budget_K: int = DEFAULT_MOVE_BUDGET_K
     replica_slots_vq2: int = DEFAULT_REPLICA_SLOTS_VQ2
     replica_slots_mxfp4: int = DEFAULT_REPLICA_SLOTS_MXFP4
+    # Asymmetric spare slots (P2, 2026-11-30): (vq2,mxfp4) spare for
+    # ~25% of layers where hot experts have mixed projection types.
+    replica_slots_vq2mx4: int = 0
+    replica_slots_mx4vq2: int = 0
     staging_buffers: int = DEFAULT_STAGING_BUFFERS
     tau_token: float = DEFAULT_TAU_TOKEN
     tau_slow: float = DEFAULT_TAU_SLOW
@@ -113,7 +117,12 @@ class MPEplbOptions:
 
     @property
     def replica_slots(self) -> dict[str, int]:
-        return {"vq2": self.replica_slots_vq2, "mxfp4": self.replica_slots_mxfp4}
+        return {
+            "vq2": self.replica_slots_vq2,
+            "mxfp4": self.replica_slots_mxfp4,
+            "vq2mx4": self.replica_slots_vq2mx4,
+            "mx4vq2": self.replica_slots_mx4vq2,
+        }
 
 
 def get_mp_eplb_options(native_options: dict | None) -> MPEplbOptions:
@@ -143,6 +152,8 @@ def get_mp_eplb_options(native_options: dict | None) -> MPEplbOptions:
         uniform=mode.endswith("_uniform"),
         move_budget_K=_positive_int(raw.get("K", DEFAULT_MOVE_BUDGET_K), "K"),
         replica_slots_vq2=_positive_int(raw.get("R_vq2", DEFAULT_REPLICA_SLOTS_VQ2), "R_vq2", allow_zero=True),
+        replica_slots_vq2mx4=_positive_int(raw.get("R_asym_vq2mx4", 0), "R_asym_vq2mx4", allow_zero=True),
+        replica_slots_mx4vq2=_positive_int(raw.get("R_asym_mx4vq2", 0), "R_asym_mx4vq2", allow_zero=True),
         replica_slots_mxfp4=_positive_int(
             raw.get("R_mx4", DEFAULT_REPLICA_SLOTS_MXFP4), "R_mx4", allow_zero=True
         ),

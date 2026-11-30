@@ -59,11 +59,9 @@ def scatter_local_to_global_cpu(
     else:
         # Use index_add_ (not index_copy_) so that when a logical expert has
         # MULTIPLE replica slots, their row counts sum to the total load for
-        # that expert (replica mode: R>0).
-        # Size guard: the ring counter tensor has capacity slots (70 with
-        # spares) while the controller's scatter index covers live slots
-        # only (64) — truncate the source to match (spare counts are 0
-        # until a fill installs and traffic reaches them).
+        # that expert (replica mode: R>0). P2: the scatter index now covers
+        # ALL slots (live + spare) — spare slot traffic feeds the resident
+        # expert's load view; empty spares map to a dummy column with 0 count.
         columns = torch.as_tensor(scatter_index, dtype=torch.long)
         src = local_cpu[..., : columns.numel()]
         global_cpu.index_add_(2, columns, src)
@@ -161,18 +159,34 @@ class _AsyncFlushWorker:
             return [pad_head + layer_rows + pad_tail for layer_rows in rows_per_layer]
 
         def live_scatter_index():
-            """Local slot -> LOGICAL expert under the live placement mirror;
-            falls back to the linear baseline identity for foreign slots."""
+            """Local slot -> LOGICAL expert column for the window scatter.
+
+            Covers ALL slots (live + spare, P2): spare slots that hold a
+            replica map to their resident expert's column — replica traffic
+            contributes to the expert's total load in the planner's view.
+            Empty spare slots (no fill yet) map to a dummy column that is
+            harmlessly added (counts are 0).
+            """
             table = self.runtime.controller.placement.get(self.ep_rank)
+            if table is None:
+                table = self.runtime.controller._exec_placement(0).get(self.ep_rank)
             if table is None:
                 return None
             residents = table.residents()
-            if len(residents) < local_n:
+            if not residents:
                 return None
+            # Use a per-layer table when available (per-layer architecture)
+            # so spare residents reflect that layer's fills
+            num_slots = len(residents)
             index = []
-            for slot in range(local_n):
+            for slot in range(num_slots):
                 e = residents[slot]
-                index.append(start + slot if e is None else e)
+                if e is not None:
+                    index.append(e)  # map to resident logical expert
+                elif slot < local_n:
+                    index.append(start + slot)  # live slot, no resident (foreign)
+                else:
+                    index.append(0)  # empty spare: dummy col (counts are 0)
             return index
 
         while not self._stop.is_set():

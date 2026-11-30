@@ -77,10 +77,18 @@ class BankSlotTable:
         for expert in order:
             slot_types.append((quant_types["w13"][expert], quant_types["w2"][expert]))
         spare_index = len(order)
+        # Symmetric spares: (vq2,vq2) or (mxfp4,mxfp4)
         for qtype in QUANT_TYPES:
             for _ in range(spare_slots.get(qtype, 0)):
                 slot_types.append((qtype, qtype))
                 spare_index += 1
+        # Asymmetric spares (P2): (vq2,mxfp4) or (mxfp4,vq2)
+        for _ in range(spare_slots.get("vq2mx4", 0)):
+            slot_types.append(("vq2", "mxfp4"))
+            spare_index += 1
+        for _ in range(spare_slots.get("mx4vq2", 0)):
+            slot_types.append(("mxfp4", "vq2"))
+            spare_index += 1
         for index, expert in enumerate(order):
             slots[("w13", quant_types["w13"][expert])][index] = expert
             slots[("w2", quant_types["w2"][expert])][index] = expert
