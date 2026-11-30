@@ -401,9 +401,18 @@ class MPRuntime:
 
         first = next(iter(layers.values()))
         self.layers = layers
+        # LOGICAL expert count for the controller — NOT the physical capacity.
+        # first.num_experts includes spare tail slots (e.g., 70 with R>0 on
+        # EP4); the controller must see the LIVE count (64) so its placement
+        # table lives at [0,64) and appends spares at [64, 64+spares).
+        # Using the capacity double-counts spares: table grows to 76 and
+        # the planner proposes dst_slot=70+ which the bank (70 slots)
+        # correctly rejects as out-of-bounds.
+        spare_per_rank = sum(v // ep_size for v in options.replica_slots.values())
+        logical_total = (first.num_experts - spare_per_rank) * ep_size
         self.controller = MPEplbController(
             options,
-            num_experts=first.num_experts * ep_size,
+            num_experts=logical_total,
             ep_size=ep_size,
             ep_rank=ep_rank,
             quant_types=quant_types,
