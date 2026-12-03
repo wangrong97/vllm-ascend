@@ -117,6 +117,10 @@ class MPEplbController:
         self._window_launches: dict[int, int] = {e: 0 for e in range(num_experts)}
         self.replica_alloc: dict[int, int] = {}
         self.revoke_history: dict[tuple[int, int], int] = {}
+        # Per-layer planning carries its own revoke hysteresis: the
+        # allocator now derives copy counts from each layer's placement,
+        # and a shared (rank, expert) history would mix layers.
+        self._layer_revoke_history: dict[int, dict[tuple[int, int], int]] = {}
         self._nbytes_fn = None
         self._spare_bytes_by_type = {"vq2": 0, "mxfp4": 0}
         self.byte_budget = 0  # finalized by bind_geometry()
@@ -128,10 +132,12 @@ class MPEplbController:
         self._plan_units: list[tuple[int, list]] = []
         self._migrate_units_total = 0
         self._migrate_layer = 0
+        self._migrate_units_done = 0  # batch commit cursor
         self._cycle_applied = 0
         self._cycle_skipped = 0
         self.cycle_count = 0
         self.last_expected_cost: list[float] = []
+        self.last_balancedness: float = 1.0  # avg/max, baseline log_balancedness 口径
         self._layer_load_hook = layer_load_hook
 
     def _exec_placement(self, layer: int) -> dict[int, BankSlotTable]:
@@ -226,6 +232,9 @@ class MPEplbController:
         if not (self.enabled and self.options.dynamic):
             return
         if self.phase == PHASE_MIGRATE:
+            if self._batch_mode():
+                self._prepare_migrate_batch()
+                return
             if self._plan_units:
                 layer, moves = self._plan_units[self._migrate_layer]
             else:
@@ -246,6 +255,9 @@ class MPEplbController:
         if self.phase == PHASE_HEAT and self._heat_done():
             self._run_planning()
         elif self.phase == PHASE_MIGRATE:
+            if self._batch_mode():
+                self._commit_migrate_batch()
+                return
             unit_layer = self._plan_units[self._migrate_layer][0] if self._plan_units else self._migrate_layer
             result = self.executor.commit_layer(unit_layer)
             self._cycle_applied += len(result.applied)
@@ -264,6 +276,60 @@ class MPEplbController:
                     self.cycle_count, self._cycle_applied, self._cycle_skipped,
                 )
                 self._finish_cycle()
+
+    # -- batch commit (migrate_batch != 1) --------------------------------------
+
+    def _batch_mode(self) -> bool:
+        return getattr(self.options, "migrate_batch", 1) != 1
+
+    def _batch_size(self) -> int:
+        """Units committed per boundary: 0 = all remaining, N = N per boundary."""
+        batch = getattr(self.options, "migrate_batch", 0)
+        total = max(1, self._migrate_units_total)
+        return total if batch <= 0 else min(total, batch)
+
+    def _prepare_migrate_batch(self) -> None:
+        """Issue the next chunk's transfers at THIS boundary (batch commit).
+
+        Fills target spare slots — count-0 groups the running decode never
+        reads — so the whole cycle's bytes move in one boundary instead of
+        one boundary per layer (PHASE_MIGRATE: 43 boundaries -> 1-2).
+        """
+        done = self._migrate_units_done
+        if done >= max(1, self._migrate_units_total):
+            return
+        size = self._batch_size()
+        if self._plan_units:
+            chunk = self._plan_units[done : done + size]
+        else:  # legacy non-units form: per-layer move lists
+            chunk = [
+                (layer, self._plan_moves_by_layer.get(layer, []))
+                for layer in range(done, min(done + size, self.num_layers))
+            ]
+        # Capacity = bundle ENTRIES over the chunk (2 projections per move).
+        capacity = sum(max(1, len(moves)) for _layer, moves in chunk) * 2
+        per_layer_ops = self.executor.prepare_batch(chunk, capacity)
+        self.executor.issue_batch(per_layer_ops)
+
+    def _commit_migrate_batch(self) -> None:
+        results = self.executor.commit_batch()
+        for result in results:
+            self._cycle_applied += len(result.applied)
+            self._cycle_skipped += len(result.skipped)
+        self._migrate_units_done += len(results) if results else 1
+        if results:
+            logger.info(
+                "[mp-eplb] cycle=%d migrate batch: units=%d applied=%d skipped=%d "
+                "(pending device commits: %d layer(s))",
+                self.cycle_count, len(results), self._cycle_applied, self._cycle_skipped,
+                self.executor.pending_device_commits(),
+            )
+        if self._migrate_units_done >= max(1, self._migrate_units_total):
+            logger.info(
+                "[mp-eplb] cycle=%d migrate done: applied=%d skipped=%d move(s) total",
+                self.cycle_count, self._cycle_applied, self._cycle_skipped,
+            )
+            self._finish_cycle()
 
     def _heat_done(self) -> bool:
         return self.step >= self._heat_steps()
@@ -319,11 +385,11 @@ class MPEplbController:
                 }
                 layer_moves = []
                 if self.cycle_count % self.options.replica_replan_every == 0:
-                    l_moves, self.replica_alloc, self.revoke_history = \
+                    l_hist = self._layer_revoke_history.setdefault(layer, {})
+                    l_moves, _, self._layer_revoke_history[layer] = \
                         self.replica_allocator.allocate(
                             layer_placement, layer_loads, self._nbytes,
-                            self.byte_budget, excluded,
-                            self.replica_alloc, self.revoke_history,
+                            self.byte_budget, excluded, {}, l_hist,
                         )
                     layer_moves.extend(l_moves)
                 l_plan = self.tcsb.plan(
@@ -379,6 +445,7 @@ class MPEplbController:
             for layer in range(self.num_layers)
         }
         self._migrate_layer = 0
+        self._migrate_units_done = 0
         self._migrate_units_total = len(self._plan_units)
         self.phase = PHASE_MIGRATE
 
@@ -393,12 +460,22 @@ class MPEplbController:
             for expert in range(self.num_experts):
                 v = sum(self._window_rows.get(expert, {}).values())
                 rank_loads[expert // live_per_rank] += v
+            # Baseline-consistent balance metric (2026-12-01): vLLM EPLB's
+            # log_balancedness = avg_tokens / max_tokens (<=1, 1.0 = perfectly
+            # balanced; vllm/distributed/eplb/eplb_state.py). Printed beside
+            # the raw rank_loads so the old max/min reading can still be
+            # derived; moe_lb-style max/avg = 1 / balancedness.
+            max_load = max(rank_loads)
+            self.last_balancedness = (
+                (total_load / self.ep_size) / max_load if max_load > 0 else 0.0
+            )
             logger.info(
                 "[mp-eplb] cycle=%d planned: layers=%d/%d total_rows=%.0f "
-                "rank_loads=%s moves=%d (per-layer) expected_cost=%s",
+                "rank_loads=%s balancedness=%.4f moves=%d (per-layer) expected_cost=%s",
                 self.cycle_count,
                 sum(1 for v in all_layer_moves.values() if v), self.num_layers,
                 total_load, [f"{v:.0f}" for v in rank_loads],
+                self.last_balancedness,
                 total_moves, self.last_expected_cost,
             )
         else:
@@ -415,6 +492,11 @@ class MPEplbController:
         self.step = 0
         self.phase = PHASE_HEAT
         self.cycle_count += 1
+        # Per-cycle semantics (2026-12-01): without this the "migrate batch/
+        # done: applied=N" lines accumulated across cycles and overstated
+        # each cycle's work (cycle1 logged applied=224 = 130+94 lifetime).
+        self._cycle_applied = 0
+        self._cycle_skipped = 0
 
     def _rank_shares_snapshot(self) -> dict[int, float]:
         shares = {r: 0.0 for r in range(self.ep_size)}

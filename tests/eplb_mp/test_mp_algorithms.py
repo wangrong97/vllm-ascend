@@ -47,7 +47,9 @@ def _options(**over):
 
 class TestReplicaAllocator:
     def test_fill_targets_hottest_and_respects_budget(self):
-        options = get_mp_eplb_options({"eplb": "static", "eplb_options": {"R_vq2": 2}})
+        options = get_mp_eplb_options(
+            {"eplb": "static", "eplb_options": {"R_vq2": 2, "R_per_layer": 2, "max_fills": 2}}
+        )
         placement = _placement(spare=(2, 2))
         loads = {0: 100.0, 1: 50.0, **{e: 1.0 for e in range(2, 8)}}
         moves, alloc, _ = ReplicaAllocator(options).allocate(
@@ -65,7 +67,7 @@ class TestReplicaAllocator:
         # Only one vq2 slot but two mxfp4 slots; a hot mxfp4 expert must not
         # be starved by cheap vq2 copies (typed-budget split, D3).
         options = get_mp_eplb_options(
-            {"eplb": "static", "eplb_options": {"R_vq2": 1, "R_mx4": 2}}
+            {"eplb": "static", "eplb_options": {"R_vq2": 1, "R_mx4": 2, "R_per_layer": 2, "max_fills": 2}}
         )
         placement = _placement(spare=(1, 2))
         loads = {0: 100.0, 6: 90.0}  # hot vq2 on rank0, hot mxfp4 on rank1
@@ -145,7 +147,9 @@ class TestUniformMode:
     """Width-agnostic variant: one value pool, no byte density."""
 
     def _uniform_options(self):
-        return get_mp_eplb_options({"eplb": "static_uniform", "eplb_options": {"R_vq2": 2, "R_mx4": 2}})
+        return get_mp_eplb_options(
+            {"eplb": "static_uniform", "eplb_options": {"R_vq2": 2, "R_mx4": 2, "R_per_layer": 2, "max_fills": 2}}
+        )
 
     def test_uniform_pool_picks_pure_value_not_byte_density(self):
         # vq2 copies are ~1.9x cheaper per byte, so the *typed* planner would
@@ -192,6 +196,74 @@ class TestUniformMode:
         assert table.alpha_sum("vq2") == table.alpha_sum("mxfp4") == 1.0
         assert amortized_unit_cost("mxfp4", 5000, 50, table) == 1.0
         assert amortized_unit_cost("vq2", 8, 8, table) == 1.0
+
+
+class TestPerLayerReplicaCap:
+    """R_per_layer: resident redundant experts per layer (all ranks/types).
+
+    Baseline EPLB and DeepInfer both keep 1-2 redundant experts per layer;
+    the spare-slot budget (R_vq2/R_mx4) only bounds physical capacity —
+    this knob bounds how many slots the planner actually fills per layer.
+    """
+
+    def test_option_parsing(self):
+        opts = get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"R_per_layer": 2}})
+        assert opts.max_replicas_per_layer == 2
+        assert get_mp_eplb_options({"eplb": "dynamic"}).max_replicas_per_layer == 1
+        with pytest.raises(ValueError, match="R_per_layer"):
+            get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"R_per_layer": -1}})
+        # 0 disables replica fills entirely
+        assert get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"R_per_layer": 0}})
+        assert get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"R_per_layer": 0}}).max_replicas_per_layer == 0
+
+    def test_cap_limits_fills_below_spare_budget(self):
+        # 4 spare vq2 slots available but R_per_layer=1: exactly one fill.
+        options = get_mp_eplb_options(
+            {"eplb": "static", "eplb_options": {"R_vq2": 4, "R_per_layer": 1, "max_fills": 4}}
+        )
+        placement = _placement(spare=(4, 0))
+        loads = {0: 100.0, 1: 50.0, **{e: 1.0 for e in range(2, 8)}}
+        moves, _, _ = ReplicaAllocator(options).allocate(placement, loads, nbytes_of, 10**9, set())
+        fills = [m for m in moves if m.kind == MOVE_FILL]
+        assert len(fills) == 1
+        assert fills[0].expert_id == 0  # hottest first
+
+    def test_cap_two_accumulates_across_calls(self):
+        # One fill per call (max_fills=1 default): the resident count reaches
+        # the cap of 2 and the third call proposes nothing even though spare
+        # slots remain free.
+        options = get_mp_eplb_options({"eplb": "static", "eplb_options": {"R_vq2": 4, "R_per_layer": 2}})
+        placement = _placement(spare=(4, 0))
+        loads = {0: 100.0, 1: 50.0, **{e: 1.0 for e in range(2, 8)}}
+        allocator = ReplicaAllocator(options)
+        m1, _, _ = allocator.allocate(placement, loads, nbytes_of, 10**9, set())
+        assert len([m for m in m1 if m.kind == MOVE_FILL]) == 1
+        m2, _, _ = allocator.allocate(placement, loads, nbytes_of, 10**9, set())
+        assert len([m for m in m2 if m.kind == MOVE_FILL]) == 1
+        m3, _, _ = allocator.allocate(placement, loads, nbytes_of, 10**9, set())
+        assert [m for m in m3 if m.kind == MOVE_FILL] == []
+        from vllm_ascend.eplb.mp.planner import _used_replica_slots_all
+
+        assert _used_replica_slots_all(placement) == 2
+
+    def test_zero_cap_disables_fills(self):
+        options = get_mp_eplb_options(
+            {"eplb": "static", "eplb_options": {"R_vq2": 4, "R_per_layer": 0, "max_fills": 4}}
+        )
+        placement = _placement(spare=(4, 0))
+        loads = {0: 100.0, 1: 50.0}
+        moves, _, _ = ReplicaAllocator(options).allocate(placement, loads, nbytes_of, 10**9, set())
+        assert [m for m in moves if m.kind == MOVE_FILL] == []
+
+    def test_spare_budget_still_binds_above_cap(self):
+        # cap 8 > 2 spare slots: the physical budget wins (legacy behavior).
+        options = get_mp_eplb_options(
+            {"eplb": "static", "eplb_options": {"R_vq2": 2, "R_per_layer": 8, "max_fills": 8}}
+        )
+        placement = _placement(spare=(2, 0))
+        loads = {0: 100.0, 1: 50.0, **{e: 1.0 for e in range(2, 8)}}
+        moves, _, _ = ReplicaAllocator(options).allocate(placement, loads, nbytes_of, 10**9, set())
+        assert len([m for m in moves if m.kind == MOVE_FILL]) == 2
 
 
 class TestSplitTable:
@@ -251,3 +323,26 @@ class TestSplitTable:
         table.record_rank_share(0, 999.0)
         after = weighted_pick(tensors["cdf"][0], tensors["route"][0], 123, 0)
         assert before == after
+
+    def test_fill_target_prefers_least_loaded_rank(self):
+        """Load-aware fill target (2026-12-02): among byte-compatible
+        candidate ranks the replica must land on the one with the LOWEST
+        window traffic — placing it on a busy rank turns that rank into
+        the all2all tail (rep profiling: notify waits +73%/event)."""
+        options = get_mp_eplb_options(
+            {"eplb": "static", "eplb_options": {"R_vq2": 6, "R_per_layer": 2, "max_fills": 2}}
+        )
+        placement = _placement(ep_size=3, num_experts=12, spare=(2, 2),
+                                vq2_experts=tuple(range(12)))  # all vq2, spares on每 rank
+        # rank0: 专家0-3(0 爆热) rank1: 4-7(全忙) rank2: 8-11(全闲)
+        loads = {0: 5000.0}
+        loads.update({e: 900.0 for e in range(4, 8)})
+        loads.update({e: 10.0 for e in range(8, 12)})
+        moves, _, _ = ReplicaAllocator(options).allocate(
+            placement, loads, nbytes_of, 10**9, set()
+        )
+        fills = [m for m in moves if m.kind == MOVE_FILL]
+        assert fills and fills[0].expert_id == 0
+        assert fills[0].dst_rank == 2, (
+            f"副本应落在最闲的 rank2, 落在了 rank{fills[0].dst_rank}"
+        )

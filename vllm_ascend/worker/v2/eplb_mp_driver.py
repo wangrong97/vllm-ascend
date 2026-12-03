@@ -237,10 +237,26 @@ class _AsyncFlushWorker:
                     # (distinct from the decode all2all group), eliminating
                     # the deadlock risk from DP non-lockstep issue order.
                     # NPU interconnect ~200 GB/s vs TCP loopback ~1 GB/s.
-                    if consistency.get("hccl_group") is not None and consistency.get("device"):
-                        gw_npu = global_window.to(consistency["device"], non_blocking=True)
-                        self._dist.all_reduce(gw_npu, group=consistency["hccl_group"])
-                        global_window.copy_(gw_npu.cpu())
+                    #
+                    # Wedge fix (2026-12-01, py-spy evidence at 09:04): the
+                    # collective MUST run on THIS thread's private stream.
+                    # Enqueued on the default stream it queued BEHIND the
+                    # main thread's incomplete DP-padding all_reduce (whose
+                    # peers were queueing behind THIS collective in turn) —
+                    # a 4-rank cross-stream deadlock at the first boundary
+                    # (EngineCores starve -> "No available shared memory
+                    # broadcast block"). MP_EPLB_HCCL_WINDOW=0 forces the
+                    # proven gloo fallback.
+                    hccl_window = os.environ.get("MP_EPLB_HCCL_WINDOW", "1").strip().lower() not in (
+                        "0", "false", "no"
+                    )
+                    if consistency.get("hccl_group") is not None and consistency.get("device") and hccl_window:
+                        with torch.npu.stream(stream):
+                            gw_npu = global_window.to(consistency["device"], non_blocking=True)
+                            self._dist.all_reduce(gw_npu, group=consistency["hccl_group"])
+                            gw_cpu = gw_npu.cpu()
+                        stream.synchronize()
+                        global_window.copy_(gw_cpu)
                     else:
                         self._dist.all_reduce(global_window, group=consistency["group"])
                     # Rows are already in global layout: feed directly.
@@ -416,7 +432,14 @@ class MpEplbDriver:
             event = done_getter()
             if event is not None:
                 event.wait()
-        executor.drain_device_commits(max_layers=1)
+        # Batch commit (migrate_batch != 1) queues the whole cycle's installs
+        # at one boundary: drain them ALL in this flush so the routing-remap
+        # flip lands at the very next boundary (PHASE_MIGRATE total latency
+        # 1-2 boundaries). Solo mode keeps the one-layer-per-step amortize.
+        batch_mode = getattr(
+            getattr(self.runtime.controller, "options", None), "migrate_batch", 1
+        ) != 1
+        executor.drain_device_commits(max_layers=None if batch_mode else 1)
         # Record an install-done event so the next cycle's sends (migration
         # stream) observe post-install bank bytes.
         before_issue = getattr(comm, "before_issue", None)
@@ -738,21 +761,29 @@ def create_mp_eplb_driver(model_runner):
     # arithmetic kept drifting from the real packing (bug O-2).
     import torch.distributed as dist
 
-    def _bitmap_types(bank, key):
+    def _bitmap_types(bank, key, capacity):
         words = bank[key]
         types = []
-        for slot in range(local_n):
+        for slot in range(capacity):
             bit = (int(words[slot // 32].item()) >> (slot % 32)) & 1
             types.append("mxfp4" if bit else "vq2")
         return types
 
     num_layers = len(layers)
     bank_device = next(iter(layers.values())).device
-    mine = torch.zeros(2, num_layers, local_n, dtype=torch.uint8, device=bank_device)
+    # 2026-12-01: the bitmap inventory covers the FULL bank capacity (live
+    # prefix + spare tail). The w4 bitmaps are written for every packed slot
+    # at bank build (path B), and replica fills target spare slots whose
+    # types the old local_n-only inventory could not answer.
+    capacities = {li: len(w.full_ffn_bank["expert_ids"]) for li, w in layers.items()}
+    if len(set(capacities.values())) != 1:
+        raise RuntimeError(f"mp-eplb: mixed bank capacities across layers: {capacities}")
+    capacity = next(iter(capacities.values()))
+    mine = torch.zeros(2, num_layers, capacity, dtype=torch.uint8, device=bank_device)
     for layer_idx, weights in layers.items():
         bank = weights.full_ffn_bank
         for pi, key in enumerate(("gate_w4", "down_w4")):
-            for slot, t in enumerate(_bitmap_types(bank, key)):
+            for slot, t in enumerate(_bitmap_types(bank, key, capacity)):
                 mine[pi, layer_idx, slot] = 1 if t == "mxfp4" else 0
     gathered = None
     if ep_size > 1:
@@ -760,11 +791,45 @@ def create_mp_eplb_driver(model_runner):
         dist.all_gather(gathered, mine)
     else:
         gathered = [mine]
+    # 2026-12-01 wedge (py-spy, 09:04+09:29): slot_type() did .item() per
+    # lookup — a sync on the DEFAULT stream per call; batch commit stages
+    # ~300 moves x 4 lookups per boundary, so the async thread crawled for
+    # minutes against a continuously-fed decode stream while EngineCores
+    # starved ("No available shared memory broadcast block"). The type
+    # bitmap is STATIC (bank packed at startup) — pin it to CPU once so the
+    # per-move compat gate and the layout quant_of lambdas are pure CPU.
+    gathered = [g.cpu() for g in gathered]
 
     def slot_type(rank: int, layer: int, projection: str, slot: int) -> str:
         pi = 0 if projection == "w13" else 1
         bit = int(gathered[rank][pi, layer, slot].item())
         return "mxfp4" if bit else "vq2"
+
+    # Drift telemetry (bug O-2): quantify where the export metadata table
+    # disagrees with the packed bank bitmap. The compat gate and the recv
+    # sizing no longer consult the metadata, but it still seeds the planner
+    # value model — this warning tracks how much reconciliation is left.
+    _drift = 0
+    _drift_samples = []
+    for _layer in range(num_layers):
+        _table = per_layer.get(_layer) or {}
+        for _rank in range(ep_size):
+            for _slot in range(local_n):
+                _gid = _rank * local_n + _slot
+                for _pi, _proj in enumerate(("w13", "w2")):
+                    _meta = _table.get(_proj, {}).get(_gid)
+                    if _meta is not None and _meta != slot_type(_rank, _layer, _proj, _slot):
+                        _drift += 1
+                        if len(_drift_samples) < 5:
+                            _drift_samples.append(
+                                f"L{_layer} e{_gid} {_proj} meta={_meta} bank={slot_type(_rank, _layer, _proj, _slot)}"
+                            )
+    if _drift:
+        logger.warning(
+            "[mp-eplb] type inventory drift vs packed banks (bug O-2): %d (layer,expert,proj) "
+            "entries disagree; compat gate now reads bitmaps only. samples: %s",
+            _drift, _drift_samples,
+        )
     for layer_idx, weights in layers.items():
         global_ids = local_to_global[layer_idx]
         layouts[layer_idx] = FullFFNBankLayout(
@@ -775,42 +840,28 @@ def create_mp_eplb_driver(model_runner):
         )
 
     def byte_compatible(layer: int, move) -> bool:
-        """Deterministic on EVERY rank (bring-up bug H, 11-25): verdicts
-        derived only from the global per-layer type table and the linear
-        baseline arithmetic (slot i on rank r packs expert r*L+i), never
-        from this rank's own layout — a rank-local judgement could
-        disagree across ranks, skip one side of a P2P pair and wedge the
-        peer's wait(). An endpoint is installable iff the arriving
-        expert's per-projection byte size equals the slot's packed
-        baseline size on that layer.
+        """Deterministic on EVERY rank (bring-up bug H, 11-25): verdicts come
+        from the gathered precision bitmaps, never from rank-local layout.
 
-        Spare-slot guard (2026-11-28, 8-card replica capture): the op2
-        packed bank has NO spare tail capacity (§11 #3) — slots >= local_n
-        do not exist on device. Replica fills target such slots; the type
-        bitmap below only covers the real slots. Without this guard the
-        fill path raises IndexError inside the async flush worker, the
-        controller wedges in PHASE_MIGRATE and every later window is
-        dropped. Skipping (not raising) lets the cycle complete and the
-        machine return to heat — R>0 degrades to swap-only behavior until
-        spare-capable banks land.
+        2026-12-01 rewrite: byte compatibility is BITMAP-VS-BITMAP. The
+        arriving expert's type used to be read from the export metadata
+        table, which has drifted from the real packing for ~252 (layer,
+        expert) pairs (bug O-2) — the first real batch-commit cycle
+        produced 468 size mismatches and 164 underrun-skipped installs.
+        The transfer is installable iff the SOURCE slot and the DESTINATION
+        slot pack the same type per projection (both read from the bitmaps);
+        the two endpoint checks of a swap collapse into that one comparison,
+        and a fill's evicted_expert=None endpoint disappears.
         """
-        table_l = per_layer[layer]
-
-        def endpoint_ok(arriving, rank, slot) -> bool:
-            if arriving is None:
-                return True
-            if not _bank_slot_exists(slot, local_n):
+        for slot in (move.src_slot, move.dst_slot):
+            if not (0 <= slot < capacity):
                 return False
-            for projection in ("w13", "w2"):
-                slot_t = slot_type(rank, layer, projection, slot)
-                arriving_t = table_l[projection].get(arriving, "vq2")
-                if slot_t != arriving_t:
-                    return False
-            return True
-
-        return endpoint_ok(move.expert_id, move.dst_rank, move.dst_slot) and endpoint_ok(
-            move.evicted_expert, move.src_rank, move.src_slot
-        )
+        for projection in ("w13", "w2"):
+            if slot_type(move.src_rank, layer, projection, move.src_slot) != slot_type(
+                move.dst_rank, layer, projection, move.dst_slot
+            ):
+                return False
+        return True
 
     runtime.controller.executor.compat_checker = byte_compatible
     from vllm.distributed import get_ep_group
@@ -818,12 +869,27 @@ def create_mp_eplb_driver(model_runner):
     # dist.P2POp needs the underlying torch ProcessGroup; get_ep_group()
     # returns vllm's GroupCoordinator wrapper (bring-up bug A, 11-24).
     ep_group = get_ep_group().device_group
+    def _expert_bitmap_type(layer: int, gid: int, proj: str, fallback: str) -> str:
+        """Type of ``gid`` read from the packed bitmap of the slot that
+        actually holds it (2026-12-01). The metadata table drifted from the
+        real packing (bug O-2, 468 mismatch + 164 underrun in one cycle) and
+        the recv sizing must agree with the compat gate bit-for-bit: the
+        mirror supplies the POSITION (slot_of residents), the bitmap supplies
+        the TYPE. Positions are planning-writeback accurate; every slot
+        holding the expert packs the same type, so any resident match is
+        valid."""
+        placement = runtime.controller._exec_placement(layer)
+        for rank in sorted(placement):
+            residents = placement[rank].residents()
+            if gid in residents:
+                return slot_type(rank, layer, proj, residents.index(gid))
+        return fallback
+
     runtime.enable_real_migration(
         ep_group,
         lambda layer: layers[layer].full_ffn_bank,
         lambda layer: layouts[layer],
-        type_getter=lambda layer, gid, proj, fallback:
-            per_layer[layer][proj].get(gid, fallback),
+        type_getter=_expert_bitmap_type,
     )
     # Plan consistency: all_reduce ring windows so every rank plans from
     # the same global load view (bring-up round 3 blocker, 11-24) —

@@ -178,6 +178,16 @@ class FullFFNBankSlicer:
         """Merged bundle shape sized by the arriving expert's own type."""
         shape = self._shape(layout, op.projection, "weight", op.quant_type)
         native = PROJECTION_TO_NATIVE[op.projection]
+        if getattr(op, "dst_slot", None) is not None:
+            # 2026-12-01: size by the DESTINATION slot's packed bytes. The
+            # bitmap gate guarantees source and destination slots pack the
+            # same type per projection, so the sender's byte count equals
+            # the dst slot size exactly. Sizing via the metadata table (or a
+            # multi-slot mirror scan, which can hit a REPLICA slot packed
+            # differently from this move's source) disagreed with the real
+            # packing — bug O-2 produced 165 undersized buffers in one cycle.
+            shape["weight_bytes"] = layout.slot_size(native, op.dst_slot)
+            return shape
         if self._type_getter is not None and layer is not None:
             arriving_type = self._type_getter(layer, op.expert_id, op.projection, op.quant_type)
         else:
@@ -187,71 +197,89 @@ class FullFFNBankSlicer:
 
 
 class FullFFNStaging:
-    """Staging bundles for incoming expert bytes, shared across layers.
+    """Staging bundles for incoming expert bytes, keyed by STAGING INDEX.
 
-    All MoE layers of one model share the same bank geometry, so ONE pool of
-    entry bundles suffices (DeepInfer's one-mirror-refresh-per-layer trick):
-    memory stays at O(one layer's moves) instead of O(num_layers x moves).
-    Safety: the executor processes layers strictly sequentially
-    (prepare -> issue -> wait -> install -> next layer, enforced by the
-    MoveStage state machine), so a single pool cannot be double-used.
+    The pool is a per-generation ``{staging_index: entry}`` dict — never a
+    positional list. The reserve()/bind path only sees indices where THIS
+    rank receives bytes (moves where the rank only sends contribute no recv
+    op), so a positional list desynced indices from buffers and randomly
+    paired moves with wrong-sized bundles (2026-12-01: 337 oversized + 165
+    undersized installs in one cycle). With direct keying, a recv buffer is
+    sized by exactly its own move's destination slot.
+
+    Memory: each batch-commit cycle binds one generation (exact-sized);
+    generations whose installs have drained are released via
+    release_before() — installs pin the generation captured at commit
+    (bug J) BY KEY, so releasing older ones cannot reindex anyone.
     """
 
     def __init__(self, num_stages: int):
-        self.num_stages = max(1, int(num_stages))
-        self._pool: list[dict[str, torch.Tensor]] = []
-        self._bound_shapes: list[dict] = []
-        # Pool generations (bug J): a grow rebind replaces buffers while the
-        # decode-stream drain may still hold pending installs from an older
-        # generation; installs pin the generation captured at commit time.
-        self._generations: list[list[dict[str, torch.Tensor]]] = []
+        self.num_stages = max(1, int(num_stages))  # legacy solo hint (keyed pool needs no replication)
+        self._pool: dict[int, dict[str, torch.Tensor]] = {}
+        self._generations: dict[int, dict[int, dict[str, torch.Tensor]]] = {}
+        self._gen_counter = 0
 
-    def bind_layer(self, layer: int, shapes, device):
-        # ``layer`` is accepted for interface stability; the pool is shared.
-        # Rebinding grows entry capacities element-wise (a later layer's
-        # mixed-quant move may need larger bundles); safe because transfers
-        # are strictly sequential across layers.
-        if self._pool:
-            grown = False
-            merged = []
-            for bound, shape in zip(self._bound_shapes, shapes):
-                merged.append({
-                    key: max(bound.get(key, 0), shape.get(key, 0))
-                    for key in ("rows", "cols", "weight_bytes", "table_bytes")
-                })
-                if merged[-1] != bound:
-                    grown = True
-            if not grown:
-                return
-            shapes = merged
-        self._bound_shapes = [dict(shape) for shape in shapes]
-        buffers = []
-        for shape in shapes:
+    def bind_layer(self, layer: int, indices, shapes, device):
+        """Bind ONE generation: ``indices[i]`` (staging index) maps to
+        ``shapes[i]``. Rebinding replaces the current pool — installs from
+        earlier batches read their own pinned generation by key."""
+        if len(indices) != len(shapes):
+            raise ValueError("staging bind: indices/shapes length mismatch")
+
+        def _entry(shape):
             # Full bundle entry: all three members always present (the
             # executor stages whole bundles, mixed vq2/mxfp4 alike).
-            entry = {
+            return {
                 "weight": torch.empty(shape["weight_bytes"], dtype=torch.uint8, device=device),
                 "table": torch.empty(shape["table_bytes"], dtype=torch.uint8, device=device),
                 "row_scale": torch.empty(shape["cols"], dtype=torch.int64, device=device),
             }
-            buffers.append(entry)
-        self._pool = buffers * self.num_stages
-        self._generations.append(self._pool)
+
+        pool = {int(index): _entry(shape) for index, shape in zip(indices, shapes)}
+        self._gen_counter += 1
+        self._generations[self._gen_counter] = pool
+        self._pool = pool
 
     def current_generation(self) -> int:
-        return len(self._generations) - 1
+        return self._gen_counter
 
     def slot(self, layer: int, staging_index: int, generation: int | None = None):
-        pool = (
-            self._generations[generation] if generation is not None and self._generations
-            else self._pool
-        )
-        return pool[staging_index % len(pool)] if pool else None
+        pool = self._generations.get(generation) if generation is not None else self._pool
+        return pool.get(int(staging_index)) if pool else None
+
+    def has_binding(self) -> bool:
+        """Whether ANY generation is bound (2026-12-01).
+
+        Replaces the old ``slot(layer, 0) is not None`` probe, which assumed
+        index 0 always exists — a positional-list artifact. With the keyed
+        pool a rank whose recv set starts at index 3 has no index-0 entry,
+        and the probe misreported "unbound", re-binding per issue and
+        CLOBBERING the batch-wide pool (632 skipped installs)."""
+        return bool(self._generations)
+
+    def release_before(self, generation: int | None = None) -> None:
+        """Drop generations strictly older than ``generation`` (default:
+        current). Installs read their pinned generation BY KEY, so releasing
+        consumed generations cannot reindex anyone. The caller passes the
+        oldest generation still referenced by pending installs (or nothing
+        when everything has drained)."""
+        floor = self._gen_counter if generation is None else int(generation)
+        for gen in [g for g in self._generations if g < floor]:
+            del self._generations[gen]
 
     def install(self, layer: int, staging_index: int, bank, layout, projection: str, slot: int,
                 generation: int | None = None):
         """P1: copy one staged bundle into its target packed slot."""
         staged = self.slot(layer, staging_index, generation)
+        if staged is None:
+            # Released generation or an index this rank never receives into:
+            # skipping loudly is the safe answer (the slot keeps its bytes).
+            logger.error(
+                "[mp-eplb] install skipped: no staging entry (released gen or send-only index) "
+                "layer=%s proj=%s slot=%d gen=%s entry=%d",
+                layer, projection, slot, generation, staging_index,
+            )
+            return
         native = PROJECTION_TO_NATIVE[projection]
         offsets = layout.offsets[native]
         table = bank["fields"][f"{native}_table"]
@@ -286,7 +314,11 @@ class FullFFNStaging:
                         "dst=%d src=%d table_bytes=%d",
                         layer, projection, slot, dst.numel(), tensor.numel(), table_bytes,
                     )
-                dst.copy_(tensor)
+                # Prefix-safe: the recv fills the buffer's prefix with the
+                # sender's actual bytes; oversized entries (grow-rebind max)
+                # carry correct data in dst.numel() prefix, garbage beyond.
+                n = min(dst.numel(), tensor.numel())
+                dst[:n].copy_(tensor[:n])
 
 
 class HCCLCommBackend(CommBackend):
@@ -334,6 +366,14 @@ class HCCLCommBackend(CommBackend):
         """Event recorded on the migration stream after the last wait()."""
         return self._done_event
 
+    def release_staging_before(self, generation: int | None = None) -> None:
+        """Drop staging generations strictly older than ``generation``.
+
+        The executor calls this after device-side drains: consumed installs
+        no longer read their pinned generation's buffers, and without the
+        release every batch-commit cycle would leak one exact-sized pool."""
+        self._staging.release_before(generation)
+
     def issue(self, ops, *, layer: int | None = None):
         import torch.distributed as dist
 
@@ -369,8 +409,45 @@ class HCCLCommBackend(CommBackend):
         with torch.npu.stream(stream):
             return dist.batch_isend_irecv(p2p)
 
+    def reserve(self, entries: int, per_layer_recv_ops: list) -> None:
+        """Pre-bind the shared staging pool for a whole batch of layers.
+
+        Aggregates shapes across ALL batch layers (they share bank geometry,
+        so one template list suffices) and grows the pool replication to
+        hold ``entries`` distinct bundle entries — one per staged (move,
+        projection) of the batch, mapped by direct index.
+        """
+        if not per_layer_recv_ops:
+            return
+        aggregated: dict[int, dict[str, int]] = {}
+        first_layer = None
+        for layer, recv_ops in per_layer_recv_ops:
+            if first_layer is None:
+                first_layer = layer
+            for op, shape in zip(recv_ops, self._slicer.recv_shapes(layer, recv_ops)):
+                entry = aggregated.setdefault(
+                    op.staging_index, {"rows": 0, "cols": 0, "weight_bytes": 0, "table_bytes": 0}
+                )
+                for key in entry:
+                    entry[key] = max(entry[key], shape.get(key, 0))
+        if first_layer is None or not aggregated:
+            return
+        indices = sorted(aggregated)
+        shapes = [aggregated[index] for index in indices]
+        device = self._slicer.bank_device(first_layer)
+        self._staging.bind_layer(first_layer, indices, shapes, device)
+
     def _ensure_staging_bound(self, layer: int, recv_ops: list[P2POp]) -> None:
-        if not recv_ops or self._staging.slot(layer, 0) is not None:
+        # Keyed-pool guard (2026-12-01): skip only when the CURRENT pool
+        # already covers EVERY recv index of this issue. The old
+        # ``slot(layer, 0) is not None`` probe assumed index 0 exists — a
+        # positional-list artifact that misreported "unbound" for rank-local
+        # index sets (re-binding per issue clobbered the batch pool: 632
+        # skipped installs); a bare has-binding check equally BREAKS solo
+        # mode, where each layer's index set differs and must rebind.
+        if not recv_ops or all(
+            self._staging.slot(layer, op.staging_index) is not None for op in recv_ops
+        ):
             return
         descriptors = self._slicer.recv_shapes(layer, recv_ops)
         aggregated: dict[int, dict[str, int]] = {}
@@ -380,9 +457,10 @@ class HCCLCommBackend(CommBackend):
             )
             for key in entry:
                 entry[key] = max(entry[key], shape.get(key, 0))
-        shapes = [aggregated[index] for index in sorted(aggregated)]
+        indices = sorted(aggregated)
+        shapes = [aggregated[index] for index in indices]
         device = self._slicer.bank_device(layer)
-        self._staging.bind_layer(layer, shapes, device)
+        self._staging.bind_layer(layer, indices, shapes, device)
 
     def wait(self, handle) -> None:
         for req in handle or ():
@@ -506,12 +584,29 @@ class MPRuntime:
             staged = staging.slot(layer, entry, generation)
             native = PROJECTION_TO_NATIVE[projection]
             slot_size = layout.slot_size(native, target_slot)
-            if staged is not None and staged.get("weight") is not None and                     staged["weight"].numel() != slot_size:
-                logger.error(  # bring-up forensics (bug K)
-                    "[mp-eplb] install mismatch: layer=%d proj=%s kind=%s arriving=%d "
+            staged_size = staged["weight"].numel() if staged is not None and staged.get("weight") is not None else None
+            if staged_size is not None and staged_size < slot_size:
+                # UNDERRUN: the buffer cannot cover the slot's packed bytes —
+                # copying would truncate; SKIP and keep the previous bytes
+                # (loudly flagged). Should not fire since recv sizing reads
+                # the dst slot directly (2026-12-01); last-line guard.
+                logger.error(
+                    "[mp-eplb] install UNDERRUN, SKIPPED: layer=%d proj=%s kind=%s arriving=%d "
                     "slot=%d slot_size=%d staged=%d gen=%s entry=%d",
                     layer, projection, move.kind, arriving, target_slot, slot_size,
-                    staged["weight"].numel(), generation, entry,
+                    staged_size, generation, entry,
+                )
+                continue
+            if staged_size is not None and staged_size > slot_size:
+                # Oversized staging entry (grow-rebind positional max across
+                # cycles): BENIGN — the recv filled the buffer's prefix with
+                # the sender's actual bytes, and install copies exactly that
+                # prefix. Telemetry only.
+                logger.warning(
+                    "[mp-eplb] install oversized entry (prefix copy): layer=%d proj=%s kind=%s "
+                    "slot=%d slot_size=%d staged=%d gen=%s entry=%d",
+                    layer, projection, move.kind, target_slot, slot_size, staged_size,
+                    generation, entry,
                 )
             staging.install(layer, entry, bank, layout, projection, target_slot, generation)
 

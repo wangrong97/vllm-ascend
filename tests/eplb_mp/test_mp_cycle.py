@@ -340,7 +340,7 @@ class TestFullFFNRuntimeWiring:
         source = bank["fields"]["gate_weight"][offsets[slot] : offsets[slot + 1]].clone()
         staging = FullFFNStaging(num_stages=2)
         staging.bind_layer(
-            0, [{"rows": 0, "cols": layout.rows["gate_up"], "weight_bytes": source.numel(),
+            0, [0], [{"rows": 0, "cols": layout.rows["gate_up"], "weight_bytes": source.numel(),
                  "table_bytes": layout.table_bytes["gate"]}],
             source.device,
         )
@@ -449,7 +449,7 @@ class TestDeviceResidentRing:
 
         def fresh_controller():
             controller = MPEplbController(
-                get_mp_eplb_options({"eplb": "dynamic"}),
+                get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"heat_steps": 64}}),
                 num_experts=8, ep_size=2, ep_rank=0,
                 quant_types=_quant_types({0, 1, 2, 3}), num_layers=2,
             )
@@ -609,7 +609,7 @@ class TestRealMigrationP1Install:
              "weight_bytes": layout.slot_bytes["down"]["vq2"],
              "table_bytes": layout.table_bytes["down"]},
         ]
-        staging.bind_layer(0, shapes, bank["fields"]["gate_weight"].device)
+        staging.bind_layer(0, [0, 1], shapes, bank["fields"]["gate_weight"].device)
         runtime._migration_staging = staging
         runtime._migration_layout_getter = lambda _layer: layout
         return runtime, weights, bank, layout, staging
@@ -722,11 +722,17 @@ class TestControllerMigrationObservability:
             controller.on_step_begin()
             controller.on_step_end()
         assert controller.phase != "heat"  # planned
+        assert controller._migrate_units_total >= 1  # this cycle has committed units
         while controller.phase == "migrate":
             controller.on_step_begin()
             controller.on_step_end()
         assert controller.cycle_count == 1
-        assert controller._cycle_applied + controller._cycle_skipped > 0
+        # Batch commit applies AND finishes inside one on_step_end: the
+        # per-cycle counters increment and reset within the same call
+        # (visible in the log lines), so they read zero after the cycle
+        # (per-cycle semantics, 2026-12-01 — they used to accumulate
+        # across cycles and overstate each cycle's work).
+        assert controller._cycle_applied == 0 and controller._cycle_skipped == 0
         # Installs deferred to the decode-stream drain; index syncs ride along.
         assert controller.executor.pending_device_commits() >= 0
         controller.executor.drain_device_commits()
@@ -1179,3 +1185,188 @@ class TestReplicaModeSwitch:
 
 def get_mp_eplb_opts(d):
     return get_mp_eplb_options(d)
+
+
+class TestBatchCommit:
+    """Batch commit (migrate_batch != 1): one boundary for the whole cycle.
+
+    Fills land in spare slots — count-0 groups the running decode never
+    reads — so every unit's transfer issues at the FIRST migrate boundary
+    and commits together (PHASE_MIGRATE: 43 boundaries -> 1-2).
+    """
+
+    def _fill(self, expert, src_slot, dst_slot):
+        return type("M", (), {"kind": MOVE_FILL, "expert_id": expert, "quant_type": "vq2",
+                              "src_rank": 0, "src_slot": src_slot, "dst_rank": 1,
+                              "dst_slot": dst_slot, "evicted_expert": None})()
+
+    def test_prepare_issue_commit_batch_applies_all_units(self):
+        placement = _placement(spare=(2, 2))
+        executor = MigrationExecutor(placement, {}, InMemoryCommBackend())
+        units = [
+            (0, [self._fill(0, 0, 4)]),
+            (1, [self._fill(1, 1, 5)]),
+        ]
+        per_layer_ops = executor.prepare_batch(units, staging_capacity=4)
+        assert [layer for layer, _ops in per_layer_ops] == [0, 1]
+        executor.issue_batch(per_layer_ops)
+        results = executor.commit_batch()
+        assert [r.layer for r in results] == [0, 1]
+        assert all(len(r.applied) == 1 for r in results)
+        table = placement[1]
+        assert table.slots[("w13", "vq2")][4] == 0
+        assert table.slots[("w13", "vq2")][5] == 1
+        assert executor.pending_device_commits() == 2  # one install plan per layer
+        assert executor.state == MoveStage.WAITING
+
+    def test_staging_indices_unique_across_units(self):
+        placement = _placement(spare=(2, 2))
+        executor = MigrationExecutor(placement, {}, InMemoryCommBackend())
+        units = [(0, [self._fill(0, 0, 4)]), (1, [self._fill(1, 1, 5)])]
+        per_layer_ops = executor.prepare_batch(units, staging_capacity=4)
+        recv_indices = [
+            op.staging_index for _layer, ops in per_layer_ops for op in ops if op.kind == "recv"
+        ]
+        # one entry per (move, projection) of the WHOLE batch, no reuse
+        assert sorted(set(recv_indices)) == [0, 1, 2, 3]
+
+    def test_staging_pool_is_index_keyed(self):
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNStaging
+
+        staging = FullFFNStaging(num_stages=2)
+        # Sparse indices: a rank that only sends some moves contributes no
+        # recv op for them — the pool must map by INDEX, not position.
+        indices = [0, 3, 7]
+        shapes = [
+            {"rows": 0, "cols": 4, "weight_bytes": 16, "table_bytes": 8},
+            {"rows": 0, "cols": 4, "weight_bytes": 32, "table_bytes": 8},
+            {"rows": 0, "cols": 4, "weight_bytes": 64, "table_bytes": 8},
+        ]
+        staging.bind_layer(0, indices, shapes, torch.device("cpu"))
+        gen1 = staging.current_generation()
+        assert staging.slot(0, 3)["weight"].numel() == 32  # exact per-index size
+        assert staging.slot(0, 7)["weight"].numel() == 64
+        assert staging.slot(0, 1) is None  # send-only index: no local buffer
+        # next batch rebinds (its own index set); gen1's installs drained
+        staging.bind_layer(0, [0], shapes[:1], torch.device("cpu"))
+        gen2 = staging.current_generation()
+        staging.release_before(gen2)  # drop consumed gen1 by KEY
+        assert staging.slot(0, 3, gen1) is None  # gen1 released
+        assert staging.slot(0, 0) is not None  # current pool serves
+        assert staging.current_generation() == gen2
+
+    def test_batch_cycle_completes_in_one_boundary(self):
+        # migrate_batch=0 is the default: every unit commits at the FIRST
+        # migrate boundary; PHASE_MIGRATE lasts exactly one step.
+        options = get_mp_eplb_options({"eplb": "dynamic"})
+        assert options.migrate_batch == 0
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=3,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 4}, 1: {0: 4}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.phase == "migrate", "planning fired at the last heat step"
+        total = controller._migrate_units_total
+        assert total >= 1
+        controller.on_step_begin()  # issue EVERY unit's transfer
+        controller.on_step_end()  # commit the whole batch
+        assert controller.phase != "migrate"
+        assert controller.cycle_count == 1
+        assert controller._migrate_units_done >= total
+
+    def test_chunked_batch_commits_n_units_per_boundary(self):
+        options = get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"migrate_batch": 2}})
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=3,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 4}, 1: {0: 4}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.phase == "migrate"
+        total = controller._migrate_units_total
+        steps = 0
+        while controller.phase == "migrate":
+            controller.on_step_begin()
+            controller.on_step_end()
+            steps += 1
+        assert controller.cycle_count == 1
+        assert steps == (total + 1) // 2  # ceil(total / 2)
+
+    def test_solo_mode_keeps_one_unit_per_boundary(self):
+        options = get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"migrate_batch": 1}})
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=3,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        hot = {0: {0: 4}, 1: {0: 4}}
+        for _ in range(controller._heat_steps()):
+            controller.record_step(hot)
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.phase == "migrate"
+        total = max(1, controller._migrate_units_total)
+        controller.on_step_begin()
+        controller.on_step_end()
+        if total > 1:
+            assert controller.phase == "migrate"  # still one unit short
+        while controller.phase == "migrate":
+            controller.on_step_begin()
+            controller.on_step_end()
+        assert controller.cycle_count == 1
+
+    def test_staging_install_prefix_copy_is_safe(self):
+        """Oversized staging entries (grow-rebind element-wise max) must copy
+        exactly the dst prefix — weight and table alike — never corrupt the
+        slot with garbage beyond the received bytes (2026-12-01)."""
+        from vllm_ascend.eplb.mp.full_ffn_runtime import FullFFNStaging
+
+        staging = FullFFNStaging(num_stages=1)
+        shapes = [{"rows": 0, "cols": 4, "weight_bytes": 8, "table_bytes": 6}]
+        staging.bind_layer(0, [0], shapes, torch.device("cpu"))
+        entry = staging.slot(0, 0)
+        entry["weight"] = torch.arange(8, dtype=torch.uint8)  # 8B staged
+        entry["table"] = torch.arange(6, dtype=torch.uint8) + 100
+        entry["row_scale"] = torch.arange(4, dtype=torch.int64)
+        bank = {"fields": {
+            "gate_weight": torch.zeros(4, dtype=torch.uint8),
+            "gate_table": torch.full((8,), 7, dtype=torch.uint8),
+            "gate_row_scale": torch.zeros((2, 4), dtype=torch.int64),  # [capacity, cols]
+        }}
+        layout = types.SimpleNamespace(
+            offsets={"gate": [0, 4, 8]},  # slot 0 packs 4 weight bytes (vq2)
+            table_bytes={"gate": 4},
+            slot_bytes={"gate": {"vq2": 4}},
+        )
+        staging.install(0, 0, bank, layout, "w13", 0)
+        assert bank["fields"]["gate_weight"].tolist() == [0, 1, 2, 3]
+        assert bank["fields"]["gate_table"].tolist() == [100, 101, 102, 103, 7, 7, 7, 7]
+        assert bank["fields"]["gate_row_scale"][0].tolist() == [0, 1, 2, 3]
+
+    def test_planned_log_reports_baseline_balancedness(self):
+        """均衡口径与基线一致: balancedness = avg/max(vLLM log_balancedness)。"""
+        options = get_mp_eplb_options({"eplb": "dynamic", "eplb_options": {"R_vq2": 8}})
+        controller = MPEplbController(
+            options, num_experts=8, ep_size=2, ep_rank=0,
+            quant_types=_quant_types({0, 1, 2, 3}), num_layers=2,
+        )
+        controller.bind_geometry(hidden=256, moe_intermediate=128)
+        # rank0(专家0-3): 1000+10+10+10=1030; rank1(专家4-7): 4*10=40
+        for e in range(8):
+            for l in range(2):
+                controller._window_rows[e][l] = 1000 if e == 0 else 10
+            controller._window_launches[e] = 3
+        controller._run_planning()
+        loads = [1030.0, 40.0]
+        expect = (sum(loads) / len(loads)) / max(loads)
+        assert abs(controller.last_balancedness - expect) < 1e-6
+        assert 0 < controller.last_balancedness <= 1.0  # 基线口径域 (0,1]

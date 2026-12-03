@@ -125,6 +125,28 @@ class TestPerLayerPlanning:
         total = len(layer0_moves) + len(layer2_moves)
         assert total > 0, "Expected at least some fills from per-layer planning"
 
+    def test_hot_expert_fills_every_layer(self):
+        """R_per_layer=1 with the same hot expert everywhere: EVERY layer
+        gets its own fill — copy counts are per-layer, not a shared counter
+        (ep_size=2 makes a shared C6 counter block layers 1+). Expert 2 is
+        (vq2, vq2) on layers 0/2 and (vq2, mxfp4) on layer 1, so the
+        asymmetric spare budget must cover layer 1."""
+        c = _make_controller(
+            16, 2, 3, per_layer=True,
+            opts={"eplb": "dynamic", "R_vq2": 8, "R_mx4": 0,
+                  "R_asym_vq2mx4": 4, "tau_slow": 0.005},
+        )
+        for e in range(16):
+            for l in range(3):
+                c._window_rows[e][l] = 1000 if e == 2 else 10
+            c._window_launches[e] = 3
+        c._run_planning()
+        for layer in range(3):
+            fills = [m for m in c._plan_moves_by_layer.get(layer, [])
+                     if getattr(m, "kind", "") == "fill"]
+            assert len(fills) == 1, f"layer {layer}: expected exactly 1 fill, got {fills}"
+            assert fills[0].expert_id == 2
+
     def test_per_layer_type_aware_fills(self):
         """Fills should only be proposed when the expert type matches
         that layer's spare slot types."""

@@ -84,6 +84,9 @@ class ReplicaAllocator:
     the expert with the largest ``load / (replicas + 1)`` — executed per
     quant-type pool so one type can never exhaust the other's slots or byte
     budget (decision D3). Evictions run first to free bytes (doc 2.5 order).
+    The number of replicas a layer may hold is capped by ``R_per_layer``
+    (resident redundant experts per layer; 1-2 is the typical operating
+    point, matching baseline EPLB / DeepInfer).
     """
 
     def __init__(self, options: MPEplbOptions, table: CostTable | None = None):
@@ -100,11 +103,24 @@ class ReplicaAllocator:
         replica_alloc: dict[int, int] | None = None,
         revoke_history: dict[tuple[int, int], int] | None = None,
     ):
-        """Mutates ``placement`` with fill/evict; returns (moves, alloc, history)."""
+        """Mutates ``placement`` with fill/evict; returns (moves, alloc, history).
+
+        Copy counts are derived from ``placement`` itself (per-layer truth).
+        The carried ``replica_alloc`` dict is accepted for API compatibility
+        only: per-layer planning keeps per-layer copy counts, and merging a
+        dict shared across layers would leak counts between layers (found
+        when adding ``R_per_layer``, 2026-11-30 — with ep_size=2 the C6 cap
+        ``max(2, ep_size)`` blocked every fill after the first layer).
+        """
         opts = self.options
-        alloc = {e: 1 for e in loads}
-        if replica_alloc:
-            alloc.update(replica_alloc)
+        alloc: dict[int, int] = {}
+        for table in placement.values():
+            for e in table.residents():
+                if e is None or e < 0:
+                    continue
+                alloc[e] = alloc.get(e, 0) + 1
+        for e in loads:
+            alloc.setdefault(e, 1)
         history = dict(revoke_history or {})
         moves: list[ExpertMove] = []
 
@@ -129,12 +145,34 @@ class ReplicaAllocator:
                     history.pop(key, None)
 
         # -- fill pass: typed pools (D3) or one width-agnostic pool ----------
+        # Max fills per planning call (per layer): 1 = only the single
+        # hottest expert (night mod 2026-11-30, user request to minimize
+        # D2D transfer and validate with one expert first).
+        max_fills = getattr(opts, "max_fills_per_cycle", 1)
+        fills_done = 0
+        # Resident cap per layer (R_per_layer, 2026-11-30): a layer holds at
+        # most N redundant experts TOTAL (all ranks, all types). Computed
+        # after the revoke pass so evictions free allowance immediately.
+        # Baseline EPLB / DeepInfer operate at 1-2 redundant experts/layer.
+        used_all = _used_replica_slots_all(placement)
+        layer_allowance = max(0, opts.max_replicas_per_layer - used_all)
+        # Per-rank window traffic (2026-12-02, load-aware fill targets): the
+        # fill used to prefer the rank with the fewest bytes used, which
+        # could park a replica on an already-busy rank and make it the
+        # all2all tail — rep-group profiling showed per-event notify/Hccl
+        # waits +73%/+35% (rendezvous skew). Traffic basis (raw window rows
+        # resident on the rank): the comm tail is traffic-driven, while
+        # compute balance stays the swap stage's (cost-weighted) job.
+        # Computed AFTER the revoke pass so evictions are reflected.
+        rank_traffic = {
+            rank: sum(loads.get(e, 0.0) for e in table.residents() if e is not None and e >= 0)
+            for rank, table in placement.items()
+        }
         if opts.uniform:
-            total_budget = (
-                opts.replica_slots["vq2"] + opts.replica_slots["mxfp4"] - _used_replica_slots_all(placement)
-            )
+            spare_remaining = opts.replica_slots["vq2"] + opts.replica_slots["mxfp4"] - used_all
+            total_budget = min(spare_remaining, layer_allowance)
             skipped: set[int] = set()
-            while total_budget > 0:
+            while total_budget > 0 and fills_done < max_fills:
                 best = None
                 for e, load in loads.items():
                     if e in excluded or e in skipped or _quant_of(placement, e) is None:
@@ -149,7 +187,7 @@ class ReplicaAllocator:
                     break
                 _, e = best
                 qtype = _quant_of(placement, e)
-                target = _pick_fill_target(placement, e, qtype, nbytes_of, byte_budget_per_rank)
+                target = _pick_fill_target(placement, rank_traffic, e, qtype, nbytes_of, byte_budget_per_rank)
                 if target is None:
                     skipped.add(e)  # no spare slot of this type; try others
                     continue
@@ -159,11 +197,14 @@ class ReplicaAllocator:
                 placement[dst_rank].fill(qtype, dst_slot, e)
                 alloc[e] = alloc.get(e, 1) + 1
                 total_budget -= 1
+                fills_done += 1
             return moves, alloc, history
 
         for qtype in QUANT_TYPES:
+            if fills_done >= max_fills or fills_done >= layer_allowance:
+                break
             budget = opts.replica_slots[qtype] - _used_replica_slots(placement, qtype)
-            while budget > 0:
+            while budget > 0 and fills_done < max_fills and fills_done < layer_allowance:
                 best = None
                 for e, load in loads.items():
                     if e in excluded or _quant_of(placement, e) != qtype:
@@ -178,7 +219,7 @@ class ReplicaAllocator:
                 if best is None:
                     break
                 _, e = best
-                target = _pick_fill_target(placement, e, qtype, nbytes_of, byte_budget_per_rank)
+                target = _pick_fill_target(placement, rank_traffic, e, qtype, nbytes_of, byte_budget_per_rank)
                 if target is None:
                     break
                 dst_rank, dst_slot = target
@@ -187,6 +228,7 @@ class ReplicaAllocator:
                 placement[dst_rank].fill(qtype, dst_slot, e)
                 alloc[e] = alloc.get(e, 1) + 1
                 budget -= 1
+                fills_done += 1
         return moves, alloc, history
 
 
@@ -305,24 +347,38 @@ def _locate(placement, expert, qtype) -> tuple[int, int]:
     raise ValueError(f"Expert {expert} not resident anywhere.")
 
 
-def _pick_fill_target(placement, expert, qtype, nbytes_of, byte_budget):
+def _pick_fill_target(placement, rank_traffic, expert, qtype, nbytes_of, byte_budget):
+    """Choose the landing rank/slot for one replica.
+
+    2026-12-02: prefer the rank with the LOWEST WINDOW TRAFFIC among the
+    byte-budget-passing candidates (was: fewest bytes used). A replica
+    parked on an already-busy rank becomes the all2all tail: rep-group
+    profiling showed per-event notify/HcclLaunch waits +73%/+35% (rendezvous
+    skew) — splitting a hot expert across two busy ranks buys nothing.
+    Bytes used stays as the tie-break."""
     bytes_e = nbytes_of(expert, qtype)
-    best = None
+    best = None  # (traffic, used, rank, slot)
     for rank in sorted(placement):
         table = placement[rank]
         if table.slot_of(expert) is not None:
             continue  # C6: at most one copy per rank
         # Type-aware: only slots whose FIXED (w13, w2) packed pair matches
-        # the expert's own types are installable without repacking.
-        free = [slot for slot in table.free_slots(qtype) if table.expert_fits(slot, expert)]
+        # the expert's own types are installable without repacking. Matched
+        # via vacant + expert_fits so asymmetric spares (vq2mx4/mx4vq2, P2)
+        # are reachable too — free_slots() covers only symmetric (qtype, qtype).
+        free = [
+            slot for slot in range(len(table.slot_types))
+            if table.vacant(slot) and table.expert_fits(slot, expert)
+        ]
         if not free:
             continue
         used = table.bytes_used(nbytes_of)
         if used + bytes_e > byte_budget:
             continue
-        if best is None or used < best[2]:
-            best = (rank, free[0], used)
-    return (best[0], best[1]) if best else None
+        traffic = rank_traffic.get(rank, 0.0)
+        if best is None or (traffic, used) < (best[0], best[1]):
+            best = (traffic, used, rank, free[0])
+    return (best[2], best[3]) if best else None
 
 
 def _swap_gain(costs, hot, cold, e_out, e_in, loads, unit_costs) -> float:

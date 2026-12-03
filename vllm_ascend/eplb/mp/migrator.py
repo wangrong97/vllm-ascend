@@ -65,6 +65,10 @@ class P2POp:
     field: str
     staging_index: int = 0
     src_slot: int | None = None  # resolved from the move (mirror may have moved)
+    # Recv-side landing slot (2026-12-01): the recv buffer is sized by the
+    # DESTINATION slot's packed bytes — the bitmap gate guarantees the
+    # source slot packs the same type, so sender bytes == dst slot size.
+    dst_slot: int | None = None
 
 
 class CommBackend:
@@ -75,6 +79,16 @@ class CommBackend:
 
     def wait(self, handle: object) -> None:
         raise NotImplementedError
+
+    def reserve(self, entries: int, per_layer_recv_ops: list) -> None:
+        """Pre-bind staging for a whole batch (batch commit, 2026-11-30).
+
+        ``entries`` is the batch-wide staging entry count; the default is a
+        no-op (backends without a staging pool). Production backends must
+        guarantee one distinct pool entry per staging index of the batch —
+        indices map directly, never reused within a batch.
+        """
+        return None
 
 
 class InMemoryCommBackend(CommBackend):
@@ -120,6 +134,14 @@ class MigrationExecutor:
         else:
             self._get_placement = lambda layer: placement
         self.placement = placement if not callable(placement) else placement(0)
+        # Per-layer architecture: the controller's planning writeback
+        # (``placements[layer] = layer_workspace``) already commits proposals
+        # into each layer's mirror, so executor-side mirror mutation would be
+        # a SECOND application of the same move — and since _apply has no
+        # layer context it landed everything on layer 0, polluting its mirror
+        # with other layers' fill targets (found 2026-12-01 in the first real
+        # batch-commit cycle: skipped=67/292 from occupied-slot collisions).
+        self._per_layer = callable(placement)
         self.split_tables = split_tables or {}
         self.comm = comm
         self.device_index_writer = device_index_writer
@@ -130,6 +152,10 @@ class MigrationExecutor:
         self._pending: list[ExpertMove] = []
         self._handle = None
         self._staging_used = 0
+        # Batch commit (2026-11-30): staged units accumulate across layers
+        # so one window boundary can prepare/issue/commit the WHOLE cycle.
+        self._batch: list[dict] = []
+        self._batch_entries = 0
         # (move, projection, entry) — pinned to a staging pool generation at
         # commit and consumed by the install hook on the decode stream.
         self._install_plan: list[tuple[ExpertMove, str, int]] = []
@@ -145,16 +171,34 @@ class MigrationExecutor:
     def prepare_layer(self, layer: int, moves: list[ExpertMove], staging_capacity: int) -> list[P2POp]:
         if self.state != MoveStage.WAITING:
             raise RuntimeError("Previous layer commit still in flight.")
+        counter = {"used": 0}
+        ops, unit = self._stage_unit(layer, moves, staging_capacity, counter)
+        self._pending = unit["pending"]
+        self._install_plan = unit["install_plan"]
+        self._staging_used = counter["used"]
+        self.state = MoveStage.READY if ops else MoveStage.TRANSFERRING
+        return ops
+
+    def _stage_unit(
+        self, layer: int, moves: list[ExpertMove], staging_capacity: int, counter: dict
+    ) -> tuple[list[P2POp], dict]:
+        """Shared body of prepare_layer / prepare_batch for ONE unit.
+
+        ``counter["used"]`` is the shared staging allocation counter: solo
+        calls pass a fresh dict (per-unit indices restart at 0), batch calls
+        share one dict so indices stay unique across the whole batch and map
+        directly onto staging pool entries.
+        """
         ordered = [m for m in moves if m.kind == MOVE_EVICT]
         ordered += [m for m in moves if m.kind == MOVE_SWAP]
         ordered += [m for m in moves if m.kind == MOVE_FILL]
-        self._pending = []
-        self._install_plan = []
-        self._staging_used = 0
+        pending: list[ExpertMove] = []
+        install_plan: list[tuple[ExpertMove, str, int]] = []
+        index_syncs: set[tuple[int, str | None]] = set()
         ops: list[P2POp] = []
         for move in ordered:
             if move.kind == MOVE_EVICT:
-                self._pending.append(move)  # local table change only, no transfer
+                pending.append(move)  # local table change only, no transfer
                 continue
             if self.compat_checker is not None and not self.compat_checker(layer, move):
                 logger.warning(
@@ -162,7 +206,7 @@ class MigrationExecutor:
                     "(per-layer packed types differ)", move.kind, move.expert_id, layer,
                 )
                 continue
-            entries = self._allocate_staging(move, staging_capacity)
+            entries = self._allocate_staging(move, staging_capacity, counter)
             if entries is None:
                 logger.warning(
                     "[mp-eplb] staging capacity %d exhausted; skipping %s move for expert %d "
@@ -170,27 +214,132 @@ class MigrationExecutor:
                     staging_capacity, move.kind, move.expert_id,
                 )
                 continue
-            self._pending.append(move)
+            pending.append(move)
             for projection, entry in entries.items():
-                self._install_plan.append((move, projection, entry))
+                install_plan.append((move, projection, entry))
                 for field_name in BUNDLE_FIELDS[move.quant_type]:
                     ops.extend(self._ops_for_field(move, projection, field_name, entry))
-        self.state = MoveStage.READY if ops else MoveStage.TRANSFERRING
-        return ops
+        unit = {
+            "layer": layer,
+            "pending": pending,
+            "install_plan": install_plan,
+            "index_syncs": index_syncs,
+            "handle": None,
+        }
+        return ops, unit
 
-    def _allocate_staging(self, move: ExpertMove, staging_capacity: int):
+    def _allocate_staging(self, move: ExpertMove, staging_capacity: int, counter: dict):
         """Reserve one FULL bundle entry per projection (weight + table +
         row_scale together). Split byte/scale entries misalign pool indices
         for mxfp4 moves, whose bundle has no row_scale field (bring-up bug C).
         Returns None when capacity is exhausted (the move is skipped whole —
-        partial bundles corrupt banks)."""
+        partial bundles corrupt banks). ``counter["used"]`` is advanced so
+        batch staging indices stay unique across units."""
         entries: dict[str, int] = {}
         for projection in PROJECTIONS:
-            if self._staging_used + 1 > staging_capacity:
+            if counter["used"] + 1 > staging_capacity:
                 return None
-            entries[projection] = self._staging_used
-            self._staging_used += 1
+            entries[projection] = counter["used"]
+            counter["used"] += 1
         return entries
+
+    # -- batch commit (2026-11-30): one boundary for the whole cycle ---------
+
+    def prepare_batch(self, units: list[tuple[int, list[ExpertMove]]], staging_capacity: int):
+        """Stage every (layer, moves) unit for a single-boundary commit.
+
+        Fills land in spare slots — count-0 groups the running decode never
+        reads — so all layers' transfers can be issued at ONE window
+        boundary and committed together; PHASE_MIGRATE shrinks from one
+        boundary per layer to ceil(units / migrate_batch). Staging indices
+        are unique across the batch (shared counter); the caller issues the
+        returned per-layer op lists via issue_batch, which reserves staging
+        pool entries for the whole batch before the first transfer.
+        """
+        if self.state != MoveStage.WAITING or self._batch:
+            raise RuntimeError("Previous layer/batch commit still in flight.")
+        counter = {"used": 0}
+        self._batch = []
+        per_layer_ops: list[tuple[int, list[P2POp]]] = []
+        for layer, moves in units:
+            ops, unit = self._stage_unit(layer, moves, staging_capacity, counter)
+            self._batch.append(unit)
+            if ops:
+                per_layer_ops.append((layer, ops))
+        self._batch_entries = counter["used"]
+        self.state = MoveStage.READY if per_layer_ops else MoveStage.TRANSFERRING
+        return per_layer_ops
+
+    def issue_batch(self, per_layer_ops: list[tuple[int, list[P2POp]]]) -> None:
+        """Reserve batch-wide staging, then issue each unit's transfers.
+
+        The reserve runs BEFORE any transfer: the shared pool must hold one
+        entry per staged (move, projection) of the WHOLE batch (indices map
+        directly), and per-unit installs pin the generation at commit time.
+        Per-unit issue order equals the plan order on every rank (identical
+        plans), so isend/irecv pairing stays consistent.
+        """
+        reserve = getattr(self.comm, "reserve", None)
+        if callable(reserve) and self._batch_entries:
+            per_layer_recv = [
+                (layer, [op for op in ops if op.kind == "recv"])
+                for layer, ops in per_layer_ops
+            ]
+            per_layer_recv = [(l, ops) for l, ops in per_layer_recv if ops]
+            if per_layer_recv:
+                reserve(self._batch_entries, per_layer_recv)
+        for layer, ops in per_layer_ops:
+            unit = self._batch_unit(layer)
+            try:
+                unit["handle"] = self.comm.issue(ops, layer=layer)
+            except Exception:
+                # A failed issue must not wedge the state machine (solo-path
+                # semantics): drop the whole batch so the next boundary can
+                # prepare again.
+                self._batch = []
+                self.state = MoveStage.WAITING
+                raise
+        self.state = MoveStage.TRANSFERRING if per_layer_ops else self.state
+
+    def _batch_unit(self, layer: int) -> dict:
+        for unit in self._batch:
+            if unit["layer"] == layer:
+                return unit
+        raise KeyError(f"layer {layer} not staged in the current batch.")
+
+    def commit_batch(self) -> list[LayerCommitResult]:
+        """Wait every in-flight transfer, apply all host mirrors, queue all
+        device installs (one LayerCommitResult per unit, plan order)."""
+        results: list[LayerCommitResult] = []
+        try:
+            for unit in self._batch:
+                if unit["handle"] is not None:
+                    self.comm.wait(unit["handle"])
+                    unit["handle"] = None
+            for unit in self._batch:
+                result = LayerCommitResult(layer=unit["layer"])
+                for move in unit["pending"]:
+                    try:
+                        self._apply(move, unit["index_syncs"])
+                        result.applied.append(move)
+                    except ValueError:
+                        result.skipped.append(move)  # rollback: P1 left untouched
+                results.append(result)
+            generation = getattr(self.comm, "last_generation", None)
+            with self._device_lock:
+                for unit in self._batch:
+                    if unit["install_plan"]:
+                        self._pending_installs.append(
+                            (unit["layer"], [(m, p, e, generation) for (m, p, e) in unit["install_plan"]])
+                        )
+                    self._pending_index_syncs.update(unit["index_syncs"])
+        except Exception:
+            self._batch = []
+            self.state = MoveStage.WAITING
+            raise
+        self._batch = []
+        self.state = MoveStage.WAITING
+        return results
 
     def _ops_for_field(self, move: ExpertMove, projection: str, field_name: str, staging_index: int):
         """Rank-relative P2P ops for one bundle field.
@@ -218,6 +367,7 @@ class MigrationExecutor:
                 kind="recv", peer_rank=move.src_rank, expert_id=move.expert_id,
                 quant_type=move.quant_type, projection=projection, field=field_name,
                 staging_index=staging_index,
+                dst_slot=move.dst_slot,
             ))
         if move.kind == MOVE_SWAP:
             if am_dst:
@@ -232,6 +382,7 @@ class MigrationExecutor:
                     kind="recv", peer_rank=move.dst_rank, expert_id=move.evicted_expert,
                     quant_type=move.quant_type, projection=projection, field=field_name,
                     staging_index=staging_index,
+                    dst_slot=move.src_slot,  # evicted lands back in the src slot
                 ))
         return ops
 
@@ -278,7 +429,7 @@ class MigrationExecutor:
         self._index_syncs.clear()
         for move in self._pending:
             try:
-                self._apply(move)
+                self._apply(move, self._index_syncs)
                 result.applied.append(move)
             except ValueError:
                 result.skipped.append(move)  # rollback: P1 left untouched
@@ -316,6 +467,18 @@ class MigrationExecutor:
         if self.device_index_writer is not None:
             for rank, quant_type in index_syncs:
                 self.device_index_writer(rank, quant_type)
+        # Release staging generations whose installs have drained: batch
+        # commit binds one exact-sized pool per cycle — without this the
+        # generation map leaks one bundle set per cycle (HBM creep).
+        release = getattr(self.comm, "release_staging_before", None)
+        if callable(release):
+            pending_gens = [
+                gen
+                for (_layer, plan) in self._pending_installs
+                for (_m, _p, _e, gen) in plan
+                if gen is not None
+            ]
+            release(min(pending_gens) if pending_gens else None)
         return drained
 
     def pending_device_commits(self) -> int:
@@ -324,9 +487,21 @@ class MigrationExecutor:
 
     # -- P1/P2 application ----------------------------------------------------
 
-    def _apply(self, move: ExpertMove) -> None:
+    def _apply(self, move: ExpertMove, index_syncs: set) -> None:
         if not getattr(move, "apply_mirror", True):
             return  # all-layer units: mirror mutates once, on the final unit
+        if self._per_layer:
+            # Planning writeback owns per-layer placement mirrors (see
+            # __init__). Split-table replica tracking still rides here; swap
+            # split maintenance needs the swapped-out expert, which only the
+            # mirror mutation knows — skipped along with it (SplitTable is
+            # not in the routing hot path).
+            if move.kind == MOVE_FILL:
+                self._split_add(move.expert_id, move.dst_rank)
+            elif move.kind == MOVE_EVICT:
+                self._split_remove(move.expert_id, move.dst_rank)
+            index_syncs.add((move.dst_rank, move.quant_type))
+            return
         table = self._get_placement(0)[move.dst_rank]
         if move.kind == MOVE_EVICT:
             table.evict(move.quant_type, move.dst_slot, move.expert_id)
@@ -344,7 +519,7 @@ class MigrationExecutor:
             self._split_add(move.expert_id, move.dst_rank)
         else:
             raise ValueError(f"Unknown move kind {move.kind!r}.")
-        self._index_syncs.add((move.dst_rank, move.quant_type))
+        index_syncs.add((move.dst_rank, move.quant_type))
 
     def _split_add(self, expert: int, rank: int) -> None:
         for split in self.split_tables.values():

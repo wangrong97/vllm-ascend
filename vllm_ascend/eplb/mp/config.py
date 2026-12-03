@@ -38,6 +38,21 @@ DEFAULT_TAU_SLOW = 0.05
 # Planning (heat) window length override: 0 = legacy auto (min(64, layers)).
 # >64 needs explicit values (night mod 2026-11-28 exp2: 100..3000 steps).
 DEFAULT_HEAT_STEPS = 0
+# Resident redundant experts per layer (all ranks, all quant types).
+# Baseline EPLB / DeepInfer both keep the redundancy count small: 1-2 per
+# layer is the typical operating point (DeepInfer decode: 1/GPU). The spare
+# slot budget (R_vq2/R_mx4/...) only bounds PHYSICAL capacity; this knob
+# bounds how many of those slots the planner actually fills per layer.
+DEFAULT_REPLICAS_PER_LAYER = 1
+# Migrate-phase commit granularity (units = per-layer move groups).
+# 1 = legacy: one unit per window boundary (43 boundaries for 43 layers).
+# 0 = batch commit (2026-11-30): every unit's transfer issues at the FIRST
+#     migrate boundary and commits together — fills target spare slots
+#     (count-0 groups the running decode never reads), so PHASE_MIGRATE
+#     shrinks to 1-2 boundaries. Staging pool grows to the batch's move
+#     bytes (~1 bundle per layer with R_per_layer=1).
+# N >= 2 = N units per boundary (bounds the staging growth to N moves).
+DEFAULT_MIGRATE_BATCH = 0
 DEFAULT_TAU_REVOKE = 0.02
 DEFAULT_REVOLVE_HYSTERESIS = 2
 DEFAULT_EWMA_LAMBDA = 0.05
@@ -53,9 +68,13 @@ _OPTION_KEYS = frozenset(
         "R_mx4",
         "R_asym_vq2mx4",
         "R_asym_mx4vq2",
+        "R_per_layer",
+        "max_fills",
+        "migrate_batch",
         "n_stage",
         "tau_token",
         "tau_slow",
+        "heat_steps",
         "tau_revoke",
         "revoke_hysteresis",
         "ewma_lambda",
@@ -104,6 +123,15 @@ class MPEplbOptions:
     # ~25% of layers where hot experts have mixed projection types.
     replica_slots_vq2mx4: int = 0
     replica_slots_mx4vq2: int = 0
+    # Resident redundant experts per layer (all ranks, all types; the EPLB
+    # paper / DeepInfer operating point is 1-2 per layer). 0 disables fills.
+    max_replicas_per_layer: int = DEFAULT_REPLICAS_PER_LAYER
+    # Max fill moves per planning call (per layer). 1 = only the single
+    # hottest expert per layer (night mod 2026-11-30: minimize D2D transfer).
+    max_fills_per_cycle: int = 1
+    # Migrate-phase commit granularity: 1 = one unit per boundary (legacy),
+    # 0 = batch commit all units in one boundary, N >= 2 = N units/boundary.
+    migrate_batch: int = DEFAULT_MIGRATE_BATCH
     staging_buffers: int = DEFAULT_STAGING_BUFFERS
     tau_token: float = DEFAULT_TAU_TOKEN
     tau_slow: float = DEFAULT_TAU_SLOW
@@ -156,6 +184,11 @@ def get_mp_eplb_options(native_options: dict | None) -> MPEplbOptions:
         replica_slots_vq2=_positive_int(raw.get("R_vq2", DEFAULT_REPLICA_SLOTS_VQ2), "R_vq2", allow_zero=True),
         replica_slots_vq2mx4=_positive_int(raw.get("R_asym_vq2mx4", 0), "R_asym_vq2mx4", allow_zero=True),
         replica_slots_mx4vq2=_positive_int(raw.get("R_asym_mx4vq2", 0), "R_asym_mx4vq2", allow_zero=True),
+        max_replicas_per_layer=_positive_int(
+            raw.get("R_per_layer", DEFAULT_REPLICAS_PER_LAYER), "R_per_layer", allow_zero=True
+        ),
+        max_fills_per_cycle=_positive_int(raw.get("max_fills", 1), "max_fills"),
+        migrate_batch=_non_negative_int(raw.get("migrate_batch", DEFAULT_MIGRATE_BATCH), "migrate_batch"),
         replica_slots_mxfp4=_positive_int(
             raw.get("R_mx4", DEFAULT_REPLICA_SLOTS_MXFP4), "R_mx4", allow_zero=True
         ),
