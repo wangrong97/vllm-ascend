@@ -366,6 +366,11 @@ class AscendVQ2A8Config(QuantizationConfig):
                         )
                     for field, (dtype, shape) in source_projection_fields(specs[kind], quant_type).items():
                         tensor = fields[field]
+                        # Byte-equivalent storage alias: older attn-aligned
+                        # exports store E8M0 scales as raw uint8 (same bit
+                        # layout); accepted here and viewed in convert_expert_tensor.
+                        if tensor["dtype"] == "U8" and dtype == "F8_E8M0" and tensor["shape"] == shape:
+                            continue
                         if tensor["dtype"] != dtype or tensor["shape"] != shape:
                             raise ValueError(f"Incorrect source-v3 tensor dtype/shape: {tensor['source_name']}.")
                     quant_types[kind][expert] = quant_type

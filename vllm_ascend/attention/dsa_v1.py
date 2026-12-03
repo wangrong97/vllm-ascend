@@ -76,8 +76,14 @@ else:
     triton_q_rms = None  # type: ignore
 
 
-# The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
-DSA_METADATA_BUFFER_SIZE = 1024
+# The SAS and QLI metadata buffers follow different operator contracts:
+#   - SAS: CANN 9.3.0 cann_ops_transformer mixed_quant_sparse_flash_mla_metadata
+#     returns 2048 int32 elements (was 1024 on CANN 9.2.0).
+#   - QLI: the built-in _C_ascend npu_quant_lightning_indexer_v2_metadata and
+#     its consumer aclnnVllmAscendQuantLightningIndexerV2 both require exactly
+#     1024 elements (EZ0015 rejects 2048).
+DSA_METADATA_BUFFER_SIZE = 2048
+QLI_METADATA_BUFFER_SIZE = 1024
 CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 _DSV4_DSA_OVERLAP_STREAM = None
@@ -711,7 +717,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             DSA_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
         )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            DSA_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -1006,7 +1012,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache[layer_name] = sas_metadata
 
-        self.sas_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = sas_metadata
+        self.sas_metadata_buffer[: sas_metadata.numel()] = sas_metadata
         return self.sas_metadata_buffer
 
     def _build_qli_metadata(
@@ -1050,7 +1056,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = qli_metadata
+        self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         return self.qli_metadata_buffer
 
     def enable_device_metadata(self) -> None:
@@ -1513,8 +1519,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][:DSA_METADATA_BUFFER_SIZE].copy_(
-                    result[:DSA_METADATA_BUFFER_SIZE]
+                self.spec_sas_metadata[draft_index - 1][: result.numel()].copy_(
+                    result[: result.numel()]
                 )
                 return self.spec_sas_metadata[draft_index - 1]
             return result

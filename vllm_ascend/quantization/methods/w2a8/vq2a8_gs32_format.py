@@ -80,8 +80,15 @@ def convert_expert_tensor(field, value, spec, quant_type):
         "F8_E4M3": torch.float8_e4m3fn,
         "F8_E8M0": getattr(torch, "float8_e8m0fnu", None),
     }[dtype_name]
-    if dtype is None or value.dtype != dtype or tuple(value.shape) != shape:
+    if dtype is None or tuple(value.shape) != shape:
         raise ValueError(f"Incorrect source-v3 {field} dtype/shape: expected {dtype_name} {shape}.")
+    if value.dtype != dtype:
+        # Byte-equivalent storage aliases are accepted: older attn-aligned
+        # exports store E8M0 scales as raw uint8 (identical bit layout).
+        if dtype_name == "F8_E8M0" and value.dtype == torch.uint8:
+            value = value.view(dtype)
+        else:
+            raise ValueError(f"Incorrect source-v3 {field} dtype/shape: expected {dtype_name} {shape}.")
     value = value.contiguous()
     if field == "codebooks":
         raw = value.view(torch.uint8)
