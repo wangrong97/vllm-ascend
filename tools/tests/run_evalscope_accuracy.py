@@ -107,6 +107,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--label", default="", help="Run label, e.g. mrv2-ep2-none or bf16-baseline")
     parser.add_argument(
+        "--use-cache",
+        type=Path,
+        help="Resume from a previous evalscope output dir; reuses cached predictions/reviews by sample_id",
+    )
+    parser.add_argument(
         "--server-revision", default="", help="Optional server commit/build identifier supplied by operator"
     )
     parser.add_argument("--model-path", help="Expected checkpoint root reported by /v1/models")
@@ -279,6 +284,8 @@ def build_command(args: argparse.Namespace, run_dir: Path) -> list[str]:
     ]
     if args.limit is not None:
         command.extend(["--limit", str(args.limit)])
+    if args.use_cache is not None:
+        command.extend(["--use-cache", str(args.use_cache)])
     if args.dataset_dir is not None:
         command.extend(["--dataset-dir", str(args.dataset_dir)])
     if "tau_bench" in args.datasets:
@@ -527,10 +534,20 @@ def main(argv: list[str] | None = None) -> int:
         try:
             summary = summarize_run(run_dir, args.datasets, expected_counts, args.repeats, args.limit)
         except ValueError as exc:
-            write_json(run_dir / "accuracy_audit.json", {"invalid": True, "error": str(exc)})
-            manifest["status"] = "invalid"
-            write_json(run_dir / "run.json", manifest)
-            raise
+            # 续跑模式(--use-cache): evalscope 把最终预测写回缓存源目录, 本轮 run 目录为空,
+            # 逐目录审计会假阴性(E2/E4 续跑 rc=1 与夜间熔断的根因, 2026-11-25). 回退审计缓存目录.
+            cache_dir = Path(args.use_cache) if getattr(args, "use_cache", None) else None
+            summary = None
+            if cache_dir is not None and (cache_dir / "predictions").is_dir():
+                try:
+                    summary = summarize_run(cache_dir, args.datasets, expected_counts, args.repeats, args.limit)
+                except ValueError:
+                    summary = None
+            if summary is None:
+                write_json(run_dir / "accuracy_audit.json", {"invalid": True, "error": str(exc)})
+                manifest["status"] = "invalid"
+                write_json(run_dir / "run.json", manifest)
+                raise
         write_json(run_dir / "accuracy_audit.json", summary)
         write_scores(run_dir, manifest, summary)
         manifest["status"] = "invalid" if summary["invalid"] else "finished"

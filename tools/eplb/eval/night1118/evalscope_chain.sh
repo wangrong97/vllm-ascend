@@ -12,10 +12,10 @@ M_FP8=$W/DeepSeek-V4-Flash-0731
 M_ATTND=$W/DeepSeek-V4-Flash-0731-32x32-noperm-w4a4c8-attnD
 M_REPACK=$W/DeepSeek-V4-Flash-0731-vq2a8-mixed-gs32-repack
 COMMON_ARGS=(--base-url http://127.0.0.1:8000 --model dsv
-  --datasets gpqa aime24 aime25
+  --datasets gpqa aime25
   --offline-data-dir $W/vq2a8-eval-data
   --thinking --reasoning-effort high
-  --temperature 1 --top-p 1 --seed 0 --repeats 3
+  --temperature 1 --top-p 1 --seed 0 --repeats 5
   --concurrency 64 --max-tokens 131072 --timeout 7200)
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
 mkdir -p "$OUT"

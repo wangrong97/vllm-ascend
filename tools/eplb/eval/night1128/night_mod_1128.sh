@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# night_mod_1128.sh — 夜间双实验编排(2026-11-29 00:00 起)
+# night_mod_1128.sh — 夜间双实验编排(2026-12-01 00:00 起, 批量提交+逐层冗余引擎)
 #
 # 实验1: vllm 服务侧并发扫描 batch = 8/16/24/32/48/64
 #   每组: off 与 混精eplb 热点专家交换(swap-only, 默认 tau_slow=0.05: 有真实失衡(>5%)才搬运)
@@ -10,14 +10,15 @@
 #   每组从日志确认 plan/搬运生效(planned moves>0 且 applied>0 → gate 记录);
 #   完成后绘图: TPOT/吞吐 vs batch / vs heat_steps(两 rep 均值±range) + SUMMARY.md
 #
-# 断点续跑: 组目录 .done 跳过。输出: output/night_mod_1128/
+# 断点续跑: 组目录 .done 跳过。输出: output/night_mod_1201/
 set -uo pipefail
+export MP_EPLB_HCCL_WINDOW=0  # 2026-12-01: HCCL 窗口 all_reduce 与 DP padding all_reduce 跨流死锁(默认流排队), 先回退已验证的 gloo 路径
 
 REPO=/mnt/share/w00608002/work/eplb/vllm-ascend
-OUT=${OUT:-/mnt/share/w00608002/work/eplb/output/night_mod_1128}
+OUT=${OUT:-/mnt/share/w00608002/work/eplb/output/night_mod_1201}
 MODEL=${MODEL:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103}
-BATCHES=${BATCHES:-"8 16 24 32 48 64"}
-HEATS=${HEATS:-"100 500 1000 1500 2000 2500 3000"}
+BATCHES=${BATCHES-"8 16 24 32 48 64"}
+HEATS=${HEATS-"100 500 1000 1500 2000 2500 3000"}
 EXP2_BATCH=${EXP2_BATCH:-32}
 IN_TOK=${IN_TOK:-0}
 OUT_TOK=${OUT_TOK:-512}
@@ -85,13 +86,14 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
   ( cd "$REPO" && env "${envs[@]}" nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy \
       > "$gdir/pd.log" 2>&1 & )
   local ok=0
-  for i in $(seq 1 40); do
+  for i in $(seq 1 90); do
     local P D PR
     P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
     D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
     PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
     [[ "$P$D$PR" == "111" ]] && { ok=1; log "$exp/$point/$mode READY (${i}x20s)"; break; }
     grep -qm1 'one instance exited' "$gdir/pd.log" 2>/dev/null && break
+    (( i % 5 == 0 )) && log "$exp/$point/$mode 起服等待 ${i}/90 (P$P D$D PR$PR)"  # 看门狗心跳
     sleep 20
   done
   if [[ "$ok" != "1" ]]; then
@@ -106,7 +108,7 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
   if [[ "$mode" != "off" ]]; then
     local planned applied
     planned=$(grep -ac "planned.*moves=[1-9]" "$gdir/pd.log" 2>/dev/null || echo 0)
-    applied=$(grep -acE "migrate: layer=.*applied=[1-9]" "$gdir/pd.log" 2>/dev/null || echo 0)
+    applied=$(grep -acE "migrate.*(layer|batch).*applied=[1-9]" "$gdir/pd.log" 2>/dev/null || echo 0)
     echo "planned_lines=$planned applied_lines=$applied" > "$gdir/migration_gate.txt"
     log "$exp/$point/$mode 搬运确认: planned=$planned applied=$applied"
   fi
@@ -116,7 +118,7 @@ run_group() {  # $1 exp  $2 point(标签)  $3 mode  $4 concurrency  $5 eplb_opti
 }
 
 SWAP_OPTS='{"K":8,"R_vq2":0,"R_mx4":0,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
-REP_OPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+REP_OPTS='{"K":8,"R_vq2":4,"R_mx4":4,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
 
 # ---- 步骤0: 试跑一组混精 eplb 专家交换, 看真实负载 ----
 #   rank 失衡 ≥1.05 → 有真实失衡(默认 tau_slow=5% 会触发搬运), 用 GSM8K 原集
@@ -137,12 +139,14 @@ step0_trial() {
   ( cd "$REPO" && env MODEL_P="$MODEL" MODEL_D="$MODEL" EPLB_MODE=dynamic EPLB_OPTIONS="$SWAP_OPTS" \
       nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy > "$tdir/pd.log" 2>&1 & )
   local ok=0
-  for i in $(seq 1 40); do
+  for i in $(seq 1 90); do
     local P D PR
     P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
     D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
     PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
-    [[ "$P$D$PR" == "111" ]] && { ok=1; break; }; sleep 20
+    [[ "$P$D$PR" == "111" ]] && { ok=1; break; }
+    (( i % 5 == 0 )) && log "起服等待 ${i}/90 (P$P D$D PR$PR)"  # 看门狗心跳
+    sleep 20
   done
   if [[ "$ok" != "1" ]]; then log "步骤0 起服失败, 沿用 GSM8K"; echo "$DATASET" > "$OUT/.dataset_decided"; return 0; fi
   timeout 900 python3 "$REPO/tools/eplb/eval/fixedlen_gsm8k_client.py" \
@@ -152,7 +156,7 @@ step0_trial() {
   sleep 5
   local ratio planned applied
   planned=$(grep -ac "planned.*moves=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
-  applied=$(grep -acE "migrate: layer=.*applied=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
+  applied=$(grep -acE "migrate.*(layer|batch).*applied=[1-9]" "$tdir/pd.log" 2>/dev/null || echo 0)
   ratio=$(python3 - "$tdir/pd.log" <<'PY'
 import re, sys
 loads = None
@@ -162,10 +166,10 @@ for line in open(sys.argv[1], errors="replace"):
     if m:
         v = [int(x.strip("' ")) for x in m.group(1).split(",")]
         loads = v  # 取最后一个周期
-print(f"{max(loads)/max(1,min(loads)):.3f}" if loads else "0")
+print(f"{max(loads)/(sum(loads)/max(1,len(loads))):.3f}" if loads else "0")  # max/avg = 1/balancedness, 基线口径
 PY
 )
-  log "步骤0 判定: plan提案=${planned}条 搬运执行=${applied}条 rank失衡=${ratio}"
+  log "步骤0 判定: plan提案=${planned}条 搬运执行=${applied}条 rank失衡(max/avg)=${ratio}"
   echo "planned_lines=$planned applied_lines=$applied rank_ratio=$ratio" > "$tdir/migration_gate.txt"
   local decided=0
   if [[ "${planned:-0}" -ge 1 && "${applied:-0}" -ge 1 ]]; then
@@ -194,23 +198,25 @@ PY
 # ---- 阶段R(最优先): 冗余专家搬运 bring-up, 直到对话正确+fill+分流真实生效 ----
 phase_replica() {
   [[ -f "$OUT/.replica_success" ]] && { log "阶段R已通过"; return 0; }
-  local ROPTS='{"K":8,"R_vq2":16,"R_mx4":8,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
+  local ROPTS='{"K":8,"R_vq2":4,"R_mx4":4,"n_stage":2,"w_lo":0.2,"w_hi":5.0,"ewma_lambda":0.05}'
   local attempt=0
   while (( attempt < 10 )); do
     attempt=$((attempt + 1))
     local rdir="$OUT/replica/attempt$attempt"
     mkdir -p "$rdir"
-    log "阶段R 尝试$attempt/4: 冗余搬运(对话正确+fill+分流)"
+    log "阶段R 尝试$attempt/10: 冗余搬运(对话正确+fill+分流)"
     clean_npu; sleep 5; wait_hbm
     ( cd "$REPO" && env MODEL_P="$MODEL" MODEL_D="$MODEL" EPLB_MODE=dynamic EPLB_OPTIONS="$ROPTS" \
         nohup bash tools/eplb/serve/run_pd_w2a8_eager_graph.sh --with-proxy > "$rdir/pd.log" 2>&1 & )
     local ok=0
-    for i in $(seq 1 40); do
+    for i in $(seq 1 90); do
       local P D PR
       P=$(curl -s --max-time 3 http://127.0.0.1:9001/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
       D=$(curl -s --max-time 3 http://127.0.0.1:9002/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
       PR=$(curl -s --max-time 3 http://127.0.0.1:8000/v1/models >/dev/null 2>&1 && echo 1 || echo 0)
-      [[ "$P$D$PR" == "111" ]] && { ok=1; break; }; sleep 20
+      [[ "$P$D$PR" == "111" ]] && { ok=1; break; }
+    (( i % 5 == 0 )) && log "起服等待 ${i}/90 (P$P D$D PR$PR)"  # 看门狗心跳
+    sleep 20
     done
     if [[ "$ok" != "1" ]]; then log "尝试$attempt 起服失败(留样)"; clean_npu; continue; fi
     # 1) 迁移前对话正确
@@ -225,7 +231,7 @@ phase_replica() {
     sleep 5
     grep -a "\[mp-eplb\]" "$rdir/pd.log" > "$rdir/mp_eplb_cycles.log" 2>/dev/null || true
     local fills rotation
-    fills=$(grep -acE "migrate: layer=.*applied=[1-9]" "$rdir/pd.log" 2>/dev/null || echo 0)
+    fills=$(grep -acE "migrate.*(layer|batch).*applied=[1-9]" "$rdir/pd.log" 2>/dev/null || echo 0)
     rotation=$(grep -ac "replica rotation active" "$rdir/pd.log" 2>/dev/null || echo 0)
     log "尝试$attempt: fill搬运=${fills}条 分流激活=${rotation}条"
     # 3) 迁移活跃期对话正确(serve 仍在)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot the night_mod_1128 sweeps: TPOT / throughput vs batch (exp1) and vs
+"""Plot the night_mod_1201 sweeps: TPOT / throughput vs batch (exp1) and vs
 heat_steps (exp2), off vs dyn, two reps averaged with min-max band."""
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def main():
     if h_points:
         plot_exp(args.out, "exp2", h_points, "Planning period heat_steps (batch=32)", "exp2_heat")
 
-    lines = ["# night_mod_1128 结果汇总", ""]
+    lines = ["# night_mod_1201 结果汇总", ""]
     for exp, points in (("exp1", b_points), ("exp2", h_points)):
         if not points:
             continue

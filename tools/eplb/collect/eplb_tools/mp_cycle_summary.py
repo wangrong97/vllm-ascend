@@ -71,8 +71,10 @@ def summarize(lines: list[str]) -> dict:
             if top5 and num_active:
                 hotspot.append(float(top5[0][1]) / (total_rows / num_active))
             rank_values = [float(v) for v in re.findall(r"'([\d.]+)'", match[5])]
-            if len(rank_values) >= 2 and min(rank_values) > 0:
-                imbalance.append(max(rank_values) / min(rank_values))
+            if len(rank_values) >= 2 and max(rank_values) > 0:
+                # Baseline-consistent (2026-12-01): balancedness = avg/max as in
+                # vLLM EPLB log_balancedness; 1.0 = perfectly balanced.
+                imbalance.append(sum(rank_values) / len(rank_values) / max(rank_values))
             continue
         if PLANONLY_RE.search(line):
             result["planonly"] += 1
@@ -89,7 +91,7 @@ def render(result: dict, source: str) -> str:
     out.append("指标                          min    p50    p90    max")
     for name, values in (
         ("热点比 top1/(total/active)", result["hotspot"]),
-        ("rank_loads 不均衡 max/min", result["imbalance"]),
+        ("rank_loads balancedness(avg/max)", result["imbalance"]),
     ):
         out.append(f"{name:<28s} {_fmt(min(values)) if values else 'nan':>6s}"
                    f" {_fmt(_med(values)):>6s} {_fmt(_pct(values, 90)):>6s}"

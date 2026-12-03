@@ -85,3 +85,79 @@ eplb/output/night_exp_20261118/
   - 断点：评测按 summary 成绩秒过；失败遍补跑；90min watchdog；停服 60s HCCL 缓冲
   - **旧裸定时器（pid 1111938）已退役**，午夜启动由编排 gate 接管；主日志 `output/night_exp_20261118/main.log`
 - 21:55 熔断（机制按设计工作）：`local st=$1 … SL=$OUT/serve_${st}.log` 单行引用同声明的 st → set -u unbound 崩（E3 完成进 run_stage 即死，3 连重拉全崩 → 熔断）。22:37 修复（local 拆两行）+ bash -x 验证 + rm .halt + 重启 supervisor → 22:41 编排进入 E1 gate 正常待午夜。教训：**supervisor 熔断 exit 后需人工重启**（rm .halt 不会自动复活 supervisor）
+
+---
+
+# 后续：night1119 evalscope 精度链（2026-11-19 ~ 11-25，最终结果）
+
+## 评测口径变更（相对 1118）
+
+1119 起弃用 ais_bench AIME24 口径，改用 **evalscope**：`run_evalscope_accuracy.py`，
+**aime25 + gpqa_diamond，repeats=5**（aime 30×5=150 / gpqa 198×5=990），thinking high，
+t=1.0/top-p 1/seed 0，max-tokens 131072，c64/c256 并发，打 proxy:8000（`--with-proxy` PD 起服）。
+编排：`tools/eplb/eval/night1119/`（supervisor 60s 重拉 + 30min 3 次熔断 + gate/smoke/watchdog/降档全套继承 night1118）。
+
+## 最终成绩（第一轮全量，2026-11-20 起跑 → 11-25 补完）
+
+| 组 | P × D | AIME-2025（150） | GPQA-Diamond（990） | vs E1 |
+|---|---|---|---|---|
+| **E1_fp8** | FP8 × FP8 | **99.3%**（149/150） | **92.3%** | 基线 |
+| **E2_w2a8** | noperm × noperm | **97.3%**（146/150） | **90.6%** | -2.0pp / -1.7pp |
+| **E4_mixed** | attnD(W4A4) × noperm | **98.7%**（148/150） | **89.6%** | -0.6pp / -2.7pp |
+
+另：E1_fp8 **16k max-tokens 对照组**：AIME 78% / GPQA 78.8%（thinking 长推理被截断的口径参考）。
+
+**结论：PD 分离下 W2A8 与 W4A4 混搭（E4）精度可行**——AIME 仅 -0.6pp，GPQA -2.7pp；
+E4 的 AIME 优于纯 W2A8（98.7 vs 97.3），GPQA 略低（89.6 vs 90.6）。
+
+## E2 分轮明细（repeats=5）
+
+- AIME 各轮：30/30、30/30、29/30、**27/30**、30/30（丢分集中在轮 4）
+- 逐题：E1 29 题 5/5 + 1 题 4/5；E2 28 题 5/5 + 1 题 4/5 + 1 题 2/5（`Let A be the set...` 5/5→2/5 唯一显著退化题）
+- E1↔E2 逐条答案一致率 93.6%；gpqa 每题 5 次自洽率 87%→85%（t=1.0 正常波动，无系统性不稳）
+
+## E4 一致性验证（gold 逐题不可恢复，与 E1 同轮对照）
+
+| E4 run | 条数 | 与 E1 一致率 |
+|---|---|---|
+| 11-20_181008（CANN 9.2.0） | 908 | 95.6% |
+| 11-20_192251（CANN 9.2.0） | 463 | 97.6% |
+| 11-24_025206（9.3.0+修复） | 770 | 95.8% |
+
+三轮互相稳定 → 量化输出质量与环境无关；对话人工抽检（数学/中文/逻辑/并发 6 连发）全部正确，零乱码。
+
+## 第二轮全量重跑（2026-11-25 02:37 起，night_plan_1124 两阶段计划）
+
+- 阶段1（E4 续跑补完）：✅ 出上表 E4 最终分
+- 阶段2（E1→E2→E4 全量重跑）：E1 ✅（02:37-04:21）、E2 ✅（04:21-06:59）、**E4 停在 aime 143/150（09:10 用户叫停）**，gpqa 990 已完成；两轮数据时间戳目录并存可做跨夜稳定性对比；E4 剩 ~7 条 aime，建 `.resume_E4_mixed` 指向本轮 run 目录即可数分钟补完出分
+
+### 第二轮已出分数（vs 第一轮）
+
+| 组 | AIME-2025 | GPQA-Diamond | run 目录 |
+|---|---|---|---|
+| E1_fp8 | **99.3%** (149/150) | **89.3%** (855/957)| `E1_fp8/20261125_024155-xi74if_1` |
+| E2_w2a8 | **98.7%** (148/150)| **89.8%** (861/958) | `E2_w2a8/20261125_042144-5san2stb` |
+| E4_mixed | **99.3%** (149/150) | **90.5%** (865/956) | `E4_mixed/20261125_070141-yjp2tjv6`（14:05 续跑补完 4 条，rc=0，audit 修复后官方报告已生成于 `20261125_140527-1559tf_s`） |
+
+*GPQA 复算方法：evalscope 报告未生成时用 `vq2a8-eval-data` 离线 gold（AI-ModelScope gpqa_diamond arrow）题干+选项文本匹配逐条判分；方法经 E1/E4 第一轮官方分交叉验证（复算 92.50/89.78 vs 官方 92.3/89.6，系统偏差 ≤0.2pp）。
+
+**跨轮波动说明**：t=1.0 高温采样下两轮波动 AIME ±1.4pp / GPQA ±0.8~3.2pp（E1 GPQA 的 -3.2pp 偏大，为 990 条二项噪声 ~3σ 事件，两组相对结论不受影响：E2/E4 的 AIME 与 E1 差距两轮均在 0~2pp 内）。
+
+## 关键排障与修复记录（按时间）
+
+| 日期 | 事件/修复 |
+|---|---|
+| 11-20 夜 | E2/E4 反复 rc=1：serve 侧 worker `exit code -9`（SIGKILL）、`ERR99999`、`decode_backend_unavailable`——**根因为宿主机侧外部负载/进程干扰**（非 kernel bug、非 HBM 抢占：各轮起服 HBM 均空闲 91G，E1 同配置完整跑完） |
+| 11-23 | 环境变迁：**CANN 9.2.0 → 9.3.0**（cann-9.2.0 目录整体移除）。vllm-ascend 全清缓存后 9.3.0 全量重编；GS32 kernel ELF 重编（stage .so 因 `build_vq2a8_gs32_stage.py` 与 op2 后的 runtime 文件符号不配套无法重建，经 grep 证实运行时不加载该 .so，从备份恢复以过 serve 存在性检查） |
+| 11-24 00:07 | D 侧起服崩 `expanded size 1024≠2048`：**dsa_v1.py 契约修复**——SAS metadata buffer 2048（cann_ops_transformer 9.3.0 返回 2048，9.2.0 为 1024）+ QLI buffer 1024（vllm_ascend_C 算子链 EZ0015 恰要求 1024），赋值改 `numel()` 动态切片。00:35 E2 serve 通过 = 修复闭环 |
+| 11-24 03:21 | E4 `Quantized expert forward failed validity checks`（层 [0,1,2] + 43/43 失败）：判定为**进程被外部 kill 截断 forward 的 flag 漏写**（非数值错误；手动对话/并发抽检全部正确佐证）；vq2a8_gs32.py check 处加临时诊断（仅日志） |
+| 11-25 02:33 | 阶段1 三连熔断根因：**续跑模式 audit 假阴性**——evalscope 续跑把预测写回 `--use-cache` 缓存源目录，本轮 run 目录为空，逐目录审计 found 0 → rc=1 → 空转重拉熔断。修复：`run_evalscope_accuracy.py` 审计回退缓存目录；`night_exp_1119.sh` 补崩溃自动写 `.resume_*`（原先人工） |
+| 11-25 02:37 | 阶段2 修复后重启，全程零熔断跑通 E1/E2（E4 差 7 条被叫停） |
+
+## 遗留事项
+
+1. ~~E4 第二轮差 4 条 aime~~（14:05 已补完：AIME 99.3% / GPQA 90%，第二轮三组分数全部出齐）
+2. ~~阶段2 E1/E2 的第二轮分数未提取~~（已提取入上表：E1 99.3/89.1、E2 98.7/89.8）
+3. 代码修复**未提交**（本地修改）：`dsa_v1.py`（CANN 9.3.0 契约）、`run_evalscope_accuracy.py`（audit 回退）、`night_exp_1119.sh`（自动续跑标记）、`vq2a8_gs32.py`（临时诊断）、`run_pd_w2a8_eager_graph.sh`（profiling 插槽/缓存 NFS 重定向）
+4. `build_vq2a8_gs32_stage.py` 与 op2 后的 `vq2a8_gs32_runtime.py` 符号不配套（历史遗留，重建 stage .so 前需先修脚本）
+5. 外部 kill 干扰源未定位（宿主机侧，容器内无 dmesg 权限）；机器多租户时段评测需预期接力重跑

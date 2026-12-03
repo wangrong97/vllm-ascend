@@ -95,7 +95,10 @@
 MP_EPLB_MODE = "off"(默认)| "static" | "dynamic" | "static_uniform" | "dynamic_uniform"
 ```
 
-`MPEplbOptions` 派生位:`enabled = mode != "off"`、`dynamic = mode.startswith("dynamic")`、`uniform = mode.endswith("_uniform")`。子选项经 `MP_EPLB_OPTIONS_JSON` 传入 `{K, R_vq2, R_mx4, n_stage, tau_token, tau_slow, tau_revoke, revoke_hysteresis, ewma_lambda, w_lo, w_hi, replica_replan_every, improvement_eps}`(全部有默认值,未知键/越界值硬拒绝)。
+`MPEplbOptions` 派生位:`enabled = mode != "off"`、`dynamic = mode.startswith("dynamic")`、`uniform = mode.endswith("_uniform")`。子选项经 `MP_EPLB_OPTIONS_JSON` 传入 `{K, R_vq2, R_mx4, R_asym_vq2mx4, R_asym_mx4vq2, R_per_layer, max_fills, migrate_batch, n_stage, heat_steps, tau_token, tau_slow, tau_revoke, revoke_hysteresis, ewma_lambda, w_lo, w_hi, replica_replan_every, improvement_eps}`(全部有默认值,未知键/越界值硬拒绝)。两个 2026-11-30 新增键:
+
+- **`R_per_layer`(默认 1)**:每层驻留冗余专家数上限(全 rank、全类型合计)。基线 EPLB 与 DeepInfer 的运行点都是每层 1-2 个(DeepInfer decode 每卡 1 个);`R_vq2/R_mx4` 只约束物理 spare 槽容量,该键约束规划器实际填多少。0 = 禁用 fill。注意:副本计数从本层 placement 派生(逐层独立),不再跨层共享 C6 计数器。
+- **`migrate_batch`(默认 0)**:迁移 phase 提交粒度。1 = 旧逐 unit 逐窗口边界(43 层需 43 个边界);0 = 批量提交——fill 只写 spare 槽(count-0 组,运行中 decode 不读),所有 unit 的传输在第一个迁移边界一次性 issue + commit,PHASE_MIGRATE 从 43 个边界缩到 1-2 个;staging 池按批量 entry 数扩容(约每层 1 个 bundle,~11MB/层)。N≥2 = 每边界提交 N 个 unit(限制 staging 增长)。D 侧 flush 在批量模式下一次性 drain 全部设备安装,下一边界翻转 log2phy、激活 rotation。
 
 ### 3.2 解析链(谁读开关、何时读)
 
