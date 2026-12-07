@@ -565,7 +565,9 @@ def phase_edit(args):
                                 base.split(".")[-2], n_out, n_in)
 
                 # ---------- 第 2 步:计算编辑 ----------
-                rows_ts = [s["w2"].get(li, {}).get(key, {}).get("ts")
+                # stats["w2"][seq] = {layer: {expert: {tu,ts,...}}}(12-07 修:
+                # 原版多取一层 "w2" 触发 KeyError)
+                rows_ts = [s.get(li, {}).get(key, {}).get("ts")
                            for s in stats["w2"]]
                 x, pm = gather(rows_ts)
                 da_ts = paired_diff(x, pm)
