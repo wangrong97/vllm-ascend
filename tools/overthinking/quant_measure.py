@@ -258,7 +258,9 @@ def main():
     ap.add_argument("--work", required=True,
                     help="输出目录(probe_stats.pt + score.json)")
     ap.add_argument("--device", default="npu")
-    ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--max-seq-len", type=int, default=135000,
+                    help="与 S3 采样 128k 对齐(12-07:探针 prefix+repeat "
+                         "可超 100k token,默认 8192 会截断/触发长度检查)")
     ap.add_argument("--tu", type=int, default=36)
     ap.add_argument("--ts", type=int, default=24)
     ap.add_argument("--top", type=int, default=2)
