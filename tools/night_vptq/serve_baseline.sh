@@ -1,0 +1,38 @@
+#!/bin/bash
+# 原始 0731 基线服务(官方原生 FP8/FP4 格式,非 vq2a8)。
+# 参考 BF16 线官方配置:max-num-seqs 64 / FULL_DECODE_ONLY / 异步 / block 128;
+# 不开 MTP(与量化侧同口径,避免投机解码干扰对比公平性)。
+set -u
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_EXEC_TIMEOUT=3600
+export ACL_DEVICE_SYNC_TIMEOUT=3600
+
+MODEL=${MODEL:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731}
+PORT=${PORT:-9000}
+
+exec vllm serve "$MODEL" \
+  --max-model-len 135000 \
+  --safetensors-load-strategy 'prefetch' \
+  --max-num-batched-tokens 4096 \
+  --served-model-name dsv \
+  --gpu-memory-utilization 0.9 \
+  --enable-expert-parallel \
+  --async-scheduling \
+  --max-num-seqs 64 \
+  --port "$PORT" \
+  --block-size 128 \
+  --no-enable-prefix-caching \
+  --tokenizer-mode deepseek_v4 \
+  --tool-call-parser deepseek_v4 \
+  --enable-auto-tool-choice \
+  --reasoning-parser deepseek_v4 \
+  --trust-remote-code \
+  --data-parallel-size 8 \
+  --tensor-parallel-size 1 \
+  --api-server-count 1 \
+  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --additional-config '{"enable_cpu_binding": "True"}'
