@@ -1,65 +1,73 @@
-# OverThinking 抑制(p50c)—— W2A8 真实权重挂载
+# OverThinking 抑制(p50c)—— W2A8 量化域挂载(2026-12-07 版)
 
-把《OverThinking抑制算法.md》的闭式权重编辑挂到 vq2a8(W2A8)推理链上:
-量化后的 W2A8 checkpoint **不再回退 BF16 重建**,选中专家的 w2 直接在
-v3 格式内改写为 MXFP4 回退编码。
+把《OverThinking抑制算法.md》的闭式权重编辑挂到 vq2a8(W2A8)推理链上。
+**量化域口径**:探针、激活采集、编辑目标全部围绕量化后的 DEPLOY 权重
+(与 S4 评测同一份),不再以稠密 BF16 为测量基准。
 
 ## 原理(五步)
 
-1. 8 条前缀对齐探针(4 对:偶=有效续写,奇=重复续写)做一次
-   teacher-forced 前向;
-2. 各残差边界尾窗(T_u=36)平均 → 四对(重复−有效)等权平均 → δ;
-   层 ℓ 的方向 u = unit(δ[下一层 ffn 输入])(读到本层写入的状态);
+1. 探针(4 对:valid=最短正常收尾,repeat=最长带循环签名)做一次
+   teacher-forced 前向(量化权重域);
+2. 各残差边界尾窗(T_u=36)平均 → 四对(repeat−valid)等权平均 → δ;
+   层 ℓ 的方向 u = unit(δ[下一层 ffn 输入]);
 3. 目标打分 q = u·(W₂·Δa),取最大 top=2 个 (层,专家);
 4. 神经元打分 s_j = Δa_j(T_s=24 窗)·(uᵀW₂[:,j]),每目标 TopK 64 列;
 5. 写回 W₂ ← W₂ − α·u·cᵀ(α=6,选中列沿 u 投影 × −5)。
 
-## 挂载方式(本工具的关键设计)
+## 工具清单(本目录)
 
-**编辑路径绕开 VQ 解码/重编码**(intra-tile 布局约定未与运行时内核
-终验,不冒险),改走 v3 原生支持的 MXFP4 回退:
+| 文件 | 职责 |
+|---|---|
+| `build_probes_aime.py` | S3:离线 aime25 题 × 量化服务采样 4 条 → valid/repeat 配对 → probes.json |
+| `quant_measure.py` | S7-measure:DEPLOY 逐层反量化 BF16 前向,采激活/残差统计 + 打分 → probe_stats.pt + score.json |
+| `p50c_apply.py` | S7-edit:按 score.json 编辑 w2,保持原格式(spec 3.1 VQ2 / MXFP4)写回 → OT_V3 |
 
-```
-w2_dense(原始域,来自稠密 BF16 源)
-   → − α·u·cᵀ                (p50c 编辑,原始域)
-   → @ wrap_rotation(2048)    (进 wrap 域,分块 32 Hadamard seed 0)
-   → ceil_x(7.25) MXFP4 编码   (标准 E2M1 网格 + E8M0 尺度)
-   → 替换该专家 w2 三字段(vq2)为两字段(mxfp4)
-```
-
-* 未选中的全部张量**字节级原样落盘**(load→save 逐层复制);
-* 坐标系自洽:wrap 部署下残差流保持原始域(运行时对 MoE 输入做 x@R
-  再乘存储的 W@R),故 u 直接作用于原始域 w2,编辑后旋转编码;
-* 代价:被编辑的 ≤2 个专家 w2 从 ~2bit 变 ~4.2bit —— 现网本就有 2759
-  个 w2_mxfp4 回退在跑,运行时路径成熟,体积/质量影响可忽略。
-
-## 依赖与目录
-
-* `VPTQ_REPO` 环境变量(默认 `/mnt/share/w00608002/work/VPTQ/VPTQ`):
-  measure 借用其 vendored 纯 torch 模型与流式 loader(官方 0731 推理
-  模型需要 tilelang 内核);
-* `--src` 稠密 BF16 源:`quantize_dsv4_final.sh prepare` 的产物
-  (`.../weights/DeepSeek-V4-Flash-0731-bf16-dense`);
-* `--ckpt` v3 导出:`export_vq2a8` 或 1103 系列导出目录。
-
-## 用法
+## 流程(S3 → S7)
 
 ```bash
-# 1) 采集探针(重复续写建议取自当前 W2A8 服务变长的真实输出)
-cp probes.example.json probes.json   # 填入 4 对真实文本
-python tools/overthinking/p50c_apply.py measure \
-    --src <稠密BF16源> --probes probes.json --work ./ot_work
+OT=/mnt/share/w00608002/work/VPTQ/vllm-ascend-vq2a8/tools/overthinking
+DEPLOY=/mnt/share/w00608002/weights/DeepSeek-V4-Flash-0731-vptq-final-block32-vq2a8
+AIME=/mnt/share/w00608002/weight/vq2a8-eval-data/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
 
-# 2) 查看 score.json 的 q 排名,确认后编辑
-python tools/overthinking/p50c_apply.py edit \
-    --src <稠密BF16源> --ckpt <v3导出> --work ./ot_work \
-    --output <新v3目录>
+# ---- 1) S3 探针(需量化服务在 :9000 运行)----
+python3 $OT/build_probes_aime.py \
+    --aime-arrow "$AIME" --port 9000 --out probes.json
+#   产物:probes.json — 4 对 {prefix, valid, repeat}
+#   行为:每题采样 4 条(temperature 1.0,max_tokens 4096),
+#        文本 = reasoning + content;最短→valid,最长→repeat;
+#        空对自动换备选题重采;逐题落盘断点(probes.json.partial)。
 
-# 3) 部署:用新目录重启服务
-MODEL=<新v3目录> bash run_w2a8_dp8_ep8.sh
+# ---- 2) S7-measure 量化域采集(无需服务,直接读 DEPLOY)----
+python3 $OT/quant_measure.py \
+    --deploy "$DEPLOY" --probes probes.json \
+    --work ./ot_work --device npu
+#   产物:ot_work/probe_stats.pt + score.json(q 排名)
+#   逐序列断点(probe_stats.partial);43 层约 35min。
+
+# ---- 3) S7-edit 编辑写回 ----
+python3 $OT/p50c_apply.py edit \
+    --ckpt /mnt/share/w00608002/weights/quant/dsv4-final-ct32x32-vq2a8-block32-v3 \
+    --hessian-dir /mnt/share/w00608002/weights/hessians/DeepSeek-V4-Flash-calibR9-block32-rot \
+    --work ./ot_work --output <OT_V3 新目录>
+#   输出 1103 平铺布局;需 repack 后起服。
+
+# ---- 4) 部署编辑后权重 ----
+python3 tools/repack_vq2a8_non_routed.py --source <OT_V3> \
+    --output <OT_DEPLOY 新目录> --quantize-fp8
+MODEL=<OT_DEPLOY> bash run_w2a8_dp8_ep8.sh
 ```
 
-## 参数(默认 = 文档在 Qwen3.5-0.8B 上的取值)
+## build_probes_aime.py 参数
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `--aime-arrow` | (必填) | 离线包 aime25 arrow 目录(评测同源) |
+| `--port` | 9000 | 量化服务端口 |
+| `--out` | (必填) | probes.json 输出路径 |
+| `--pairs` | 4 | 探针对数(取题数) |
+| `--samples` | 4 | 每题采样条数(配对候选) |
+
+## 参数(quant_measure / p50c_apply)
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
@@ -67,13 +75,19 @@ MODEL=<新v3目录> bash run_w2a8_dp8_ep8.sh
 | `--top` | 2 | 保留编辑目标数 L |
 | `--cols` | 64 | 每目标列数 k |
 | `--alpha` | 6 | 写回剂量(投影 × −5) |
+| `--layer-limit` | 无 | 冒烟用:quant_measure 只跑前 N 层 |
 
-272B 上首跑建议:先 measure 看 q 排名分布再决定 edit;编辑后做
-A/B 评测(`eval_w2a8.sh`,对比平均输出长度与 gpqa/aime 成绩)。
+## 关键设计(2026-12-07 定稿)
+
+* **量化域采集**:DEPLOY(S4 同款)逐层反量化成 BF16 填 vendored 模型
+  前向——激活/残差反映量化模型真实内部状态;打分投影的 W2 同取量化域。
+* **spec 3.1 直写**:edit 保持原格式(VQ2 竖条打包 + scale13zero 截断 /
+  MXFP4),与 native DecodeW2Lut 逐位一致,不再走 MXFP4 回退的绕路。
+* **w2 输入取量化域近似**:vllm fused native 算子内部拿不到(A8 后
+  int8),反量化前向的 w2 输入落在 BF16 编辑域,与 requantize 同域。
 
 ## 局限(诚实清单)
 
-* 常数沿用 0.8B 模型取值,272B 首跑需核对(可 CLI 调整);
-* measure 在稠密 BF16 源上测量(文档口径:原始模型);若要在量化后
-  权重上测量,需先解决 v3 intra-tile 布局与运行时内核的终验;
-* 未含下游验证 —— 编辑后请做生成质量回归(输出长度分布 + 准确率)。
+* 常数沿用 Qwen3.5-0.8B 取值,272B 首跑需核对(可 CLI 调整);
+* 反量化前向不模拟激活 A8 量化(噪声 ~0.4%,对方向/列排名影响小);
+* 编辑后请做生成质量回归(S7.5 对话验证 + S8 输出长度/准确率对比)。
