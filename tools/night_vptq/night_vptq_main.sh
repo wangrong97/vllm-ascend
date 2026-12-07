@@ -428,15 +428,18 @@ s6_compare() {
     [ -f "$STATE/s6.done" ] && { log "S6 done(skip)"; return 0; }
     log "S6: 对比归档"
     {
-        echo "# 夜间对比报告(量化 vs 基线;gpqa+aime25 ×${REPEATS},thinking,t=1)"
+        echo "# 夜间对比报告(量化 vs 基线 vs overthinking 编辑;gpqa+aime25 ×${REPEATS},thinking,t=1)"
         echo "- 生成:$(date '+%F %T')"
         echo "- 量化服务模型:$DEPLOY_DIR"
         echo
         echo "## 原始报告位置"
         echo "- 量化:$RUN_DIR/accuracy_quant/"
         echo "- 基线:$RUN_DIR/accuracy_base/"
+        echo "- OverThinking 编辑后:$RUN_DIR/accuracy_edited/"
+        echo "- 对比要点:accuracy 与平均输出长度 / 截断数(量化 vs 编辑 = overthinking 抑制效果)"
         echo "- 汇总(evalscope 报告 json,含 accuracy 与截断统计):"
         for f in $(find "$RUN_DIR/accuracy_quant" "$RUN_DIR/accuracy_base" \
+                     "$RUN_DIR/accuracy_edited" \
                      -name "*.json" 2>/dev/null | sort); do
             echo "  - $f"
         done
@@ -481,11 +484,6 @@ s8_eval_edited() {
     GUARD_LOGS="$RUN_DIR/accuracy_edited" \
         guard_run s8 run_eval vq2a8 edited || { stop_services; return 1; }
     stop_services
-    {
-        echo; echo "## OverThinking 前后(同口径)"
-        echo "- 报告:量化 $RUN_DIR/accuracy_quant/ ↔ 编辑 $RUN_DIR/accuracy_edited/"
-        echo "- 对比要点:accuracy 与平均输出长度 / 截断数"
-    } >> "$RUN_DIR/REPORT.md"
     touch "$STATE/s8.done"
 }
 
@@ -508,15 +506,17 @@ s2_serve_verify || { update_md "S2 服务验证失败"; exit 1; }
 update_md "S2 量化服务对话验证通过"
 s3_probes       || { stop_services; update_md "S3 探针构造失败"; exit 1; }
 update_md "S3 探针构造完成"
+# 2026-12-07 用户指示夜间 05:00 启动:overthinking 线优先(凌晨窗口完成
+# S7/S8 核心),评测线(S4/S5)白天靠 supervisor 自愈重试,S6 最后汇总三份。
+s7_overthinking || { update_md "S7 overthinking 挂载失败"; exit 1; }
+update_md "S7 overthinking 编辑完成(含验证)"
+s8_eval_edited  || { update_md "S8 编辑后评测失败"; exit 1; }
+update_md "S8 编辑后评测完成"
 s4_eval_quant   || { update_md "S4 量化评测失败"; exit 1; }
 update_md "S4 量化评测完成"
 s5_baseline     || { update_md "S5 基线评测失败"; exit 1; }
 update_md "S5 基线评测完成"
 s6_compare      || { update_md "S6 对比归档失败"; exit 1; }
-update_md "S6 对比报告生成"
-s7_overthinking || { update_md "S7 overthinking 挂载失败"; exit 1; }
-update_md "S7 overthinking 编辑完成(含验证)"
-s8_eval_edited  || { update_md "S8 编辑后评测失败"; exit 1; }
-update_md "S8 编辑后评测完成,全链结束"
+update_md "S6 对比报告生成(quant/base/edited 三份),全链结束"
 touch "$OUT_ROOT/.night_finished"
 log "===== 夜间链全部完成 ====="
