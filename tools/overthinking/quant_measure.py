@@ -264,68 +264,79 @@ def main():
     ap.add_argument("--top", type=int, default=2)
     ap.add_argument("--layer-limit", type=int, default=None,
                     help="冒烟用:只跑前 N 层")
+    ap.add_argument("--score-only", action="store_true",
+                    help="跳过采集,直接读 work/probe_stats.pt 重打分"
+                         "(改打分策略时复用已有采集,省时)")
     a = ap.parse_args()
 
     sys.path.insert(0, VPTQ_REPO)
-    from vptq.tools.deepseek_v4.loader import streamed_forward
 
     os.makedirs(a.work, exist_ok=True)
-    pairs = json.load(open(a.probes, encoding="utf-8"))["pairs"]
-    seqs = []
-    for p in pairs:
-        seqs.append(p["prefix"] + p["valid"])
-        seqs.append(p["prefix"] + p["repeat"])
 
-    from transformers import AutoTokenizer, PreTrainedTokenizerFast
-    try:
-        tok = AutoTokenizer.from_pretrained(a.config_dir)
-    except Exception:
-        tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(
-            a.config_dir, "tokenizer.json"))
+    if a.score_only:
+        stats = torch.load(os.path.join(a.work, "probe_stats.pt"),
+                           weights_only=False)
+        dq = DeployDequant(a.deploy)
+        logger.info("score-only: 读已有 probe_stats.pt 重打分")
+    else:
+        from vptq.tools.deepseek_v4.loader import streamed_forward
+        pairs = json.load(open(a.probes, encoding="utf-8"))["pairs"]
+        seqs = []
+        for p in pairs:
+            seqs.append(p["prefix"] + p["valid"])
+            seqs.append(p["prefix"] + p["repeat"])
 
-    model = build_empty_model(a.config_dir, a.max_seq_len, a.layer_limit)
-    n_layers_run = len(model.layers)
-    dq = DeployDequant(a.deploy)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        try:
+            tok = AutoTokenizer.from_pretrained(a.config_dir)
+        except Exception:
+            tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(
+                a.config_dir, "tokenizer.json"))
 
-    # embed(以及 head 之前的全局件)来自 DEPLOY non_routed
-    emb = dq.global_tensor("embed.weight")
-    model.embed.weight.data = emb.to(model.embed.weight.dtype)
+        model = build_empty_model(a.config_dir, a.max_seq_len,
+                                  a.layer_limit)
+        dq = DeployDequant(a.deploy)
 
-    dev = torch.device(a.device)
-    # 逐序列断点(环境 killer ~20min;全量 43 层约 35min,被杀后续跑)
-    partial_path = os.path.join(a.work, "probe_stats.partial")
-    done = []
-    if os.path.exists(partial_path):
-        done = torch.load(partial_path, weights_only=False)
-        logger.info("断点续采:已完成 %d/%d 序列", len(done), len(seqs))
-    for i, text in enumerate(seqs):
-        if i < len(done):
-            continue
-        ids = tok(text, return_tensors=None).input_ids
-        n_i = len(ids)
-        if n_i < max(a.tu, a.ts):
-            raise SystemExit(f"探针 {i} 长度 {n_i} < 窗口")
-        col = ProbeCollector(model, a.tu, a.ts, n_i)
-        streamed_forward(
-            model, torch.tensor([ids], dtype=torch.long), dev,
-            residency="stream", batch_size=1,
-            on_layer_start=lambda li: fill_layer(model, li,
-                                                 dq.layer_tensors(li)),
-            on_layer_done=lambda li: release_layer(model, li),
-        )
-        for h in col.handles:
-            h.remove()
-        done.append({"n_i": n_i, "ffn_in": dict(col.ffn_in),
-                     "ffn_out": dict(col.ffn_out), "w2": col.w2})
-        torch.save(done, partial_path)
-        del col
-        logger.info("量化域探针 %d/%d 完成(n_i=%d)",
-                    i + 1, len(seqs), n_i)
-    stats = {"n_i": [d["n_i"] for d in done],
-             "ffn_in": [d["ffn_in"] for d in done],
-             "ffn_out": [d["ffn_out"] for d in done],
-             "w2": [d["w2"] for d in done]}
-    torch.save(stats, os.path.join(a.work, "probe_stats.pt"))
+    if not a.score_only:
+        # embed(以及 head 之前的全局件)来自 DEPLOY non_routed
+        emb = dq.global_tensor("embed.weight")
+        model.embed.weight.data = emb.to(model.embed.weight.dtype)
+
+        dev = torch.device(a.device)
+        # 逐序列断点(环境 killer ~20min;全量 43 层约 35min,被杀后续跑)
+        partial_path = os.path.join(a.work, "probe_stats.partial")
+        done = []
+        if os.path.exists(partial_path):
+            done = torch.load(partial_path, weights_only=False)
+            logger.info("断点续采:已完成 %d/%d 序列", len(done), len(seqs))
+        for i, text in enumerate(seqs):
+            if i < len(done):
+                continue
+            ids = tok(text, return_tensors=None).input_ids
+            n_i = len(ids)
+            if n_i < max(a.tu, a.ts):
+                raise SystemExit(f"探针 {i} 长度 {n_i} < 窗口")
+            col = ProbeCollector(model, a.tu, a.ts, n_i)
+            streamed_forward(
+                model, torch.tensor([ids], dtype=torch.long), dev,
+                residency="stream", batch_size=1,
+                on_layer_start=lambda li: fill_layer(model, li,
+                                                     dq.layer_tensors(li)),
+                on_layer_done=lambda li: release_layer(model, li),
+            )
+            for h in col.handles:
+                h.remove()
+            done.append({"n_i": n_i, "ffn_in": dict(col.ffn_in),
+                         "ffn_out": dict(col.ffn_out), "w2": col.w2})
+            torch.save(done, partial_path)
+            del col
+            logger.info("量化域探针 %d/%d 完成(n_i=%d)",
+                        i + 1, len(seqs), n_i)
+        stats = {"n_i": [d["n_i"] for d in done],
+                 "ffn_in": [d["ffn_in"] for d in done],
+                 "ffn_out": [d["ffn_out"] for d in done],
+                 "w2": [d["w2"] for d in done]}
+        torch.save(stats, os.path.join(a.work, "probe_stats.pt"))
 
     # ---- 打分(u @ W2,W2 = DEPLOY 反量化;量化域投影) ----
     n_layers = len(stats["ffn_in"][0])
@@ -347,6 +358,10 @@ def main():
                       key=lambda k: (isinstance(k, int), k))
         w2s = dq.layer_w2_only(li)
         for key in keys:
+            if key == "shared":
+                continue   # 用户指示(12-07):只在路由专家中选择;
+                           # shared 每 token 都命中,Δa 统计偏稳,
+                           # q 系统性偏高,是打分偏差而非真实重复主因
             rows_tu = [d.get(key).get("tu") for d in layer_w2]
             x, pm = gather(rows_tu)
             if x is None:
@@ -367,7 +382,8 @@ def main():
         del w2s
     scored.sort(key=lambda t: t["q"], reverse=True)
     sel = scored[: a.top]
-    json.dump({"tu": a.tu, "ts": a.ts, "n_seq": len(seqs),
+    json.dump({"tu": a.tu, "ts": a.ts,
+               "n_seq": len(stats["n_i"]),
                "selection": sel, "targets": scored[:64]},
               open(os.path.join(a.work, "score.json"), "w"),
               ensure_ascii=False, indent=1)

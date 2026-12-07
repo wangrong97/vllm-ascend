@@ -30,7 +30,10 @@ def load_questions(arrow_dir, n):
     return [str(x).strip() for x in table.column(qcol).to_pylist()[:n]]
 
 
-def chat(port, prompt, max_tokens=4096, temperature=1.0, n=1):
+def chat(port, prompt, max_tokens=131072, temperature=1.0, n=1):
+    # max_tokens=128k(用户指示 12-07):路由专家 top6/256 命中率仅
+    # ~2.3%,短采样下 S7 的 paired_diff 凑不齐任何一对 valid/repeat
+    # 同命中 → 0 目标;128k 长输出让每专家命中次数足够配对。
     body = json.dumps({
         "model": "dsv",
         "messages": [{"role": "user", "content": prompt}],
