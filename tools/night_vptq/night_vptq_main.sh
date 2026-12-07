@@ -267,7 +267,7 @@ $WEIGHTS/quant/dsv4-final-ct32x32-rowfp8-block32-abs/logs/shard1.log" \
 # ------------------------------ 服务起停 + 对话验证 ---------------------------
 serve_up() {
     gate_npu
-    MODEL=$1 PORT=$PORT MODE=eager MAX_SEQS=64 \
+    MODEL=$1 PORT=$PORT MODE=graph MAX_SEQS=64 \
         setsid nohup bash "$VQ_REPO/run_w2a8_dp8_ep8.sh" \
         > "$STATE/serve_$(date +%H%M).log" 2>&1 &
     local wv=0
