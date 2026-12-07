@@ -371,7 +371,9 @@ s3_probes() {
         serve_and_verify "$DEPLOY_DIR" s3 || { log "S3 起服失败"; return 1; }
     fi
     log "S3: 构造 overthinking 探针(离线 aime25 题 + 服务采样配对)"
-    python3 "$VQ_REPO/tools/night_vptq/build_probes_aime.py" \
+    # 2026-12-07:脚本统一归入 tools/overthinking/(唯一来源,与
+    # quant_measure/p50c_apply 同目录)
+    python3 "$VQ_REPO/tools/overthinking/build_probes_aime.py" \
         --aime-arrow "$AIME25_ARROW" --port "$PORT" --out "$PROBES" \
         >> "$STATE/s3.log" 2>&1 || { log "S3 失败"; return 1; }
     cp "$PROBES" "$RUN_DIR/probes_archive.json"
