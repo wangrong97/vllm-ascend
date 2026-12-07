@@ -377,8 +377,13 @@ class ProbeCollector:
                 idx = self.gate_idx.get(li)
                 if idx is None:
                     return
-                pos = (idx == key).nonzero().flatten()
-                if x.shape[0] != pos.numel():
+                # (idx == key) 是 (tokens, topk) 二维;nonzero 的
+                # 第 0 列才是 token 位置(与 MoE.forward 的
+                # torch.where(indices == i) 第 0 列一致)。
+                # 12-07 修:原 flatten() 把 (token,slot) 展平,
+                # 维度与 x(该专家收到的 token 数)不匹配,记录全跳过。
+                pos = (idx == key).nonzero()[:, 0]
+                if pos.numel() == 0 or x.shape[0] != pos.numel():
                     return
             rec = self.w2.setdefault(li, {}).setdefault(key, {})
             for nm, win in (("tu", self.tu), ("ts", self.ts)):
