@@ -53,6 +53,29 @@ FP8_MAX = 448.0
 # =========================================================================
 # 向量化 VQ2 解码(spec 3.1;与 p50c_apply.decode_vq2 逐位一致,提速用)
 # =========================================================================
+def paired_diff_loose(rows):
+    """宽松配对差分:seq 奇偶对(valid/repeat)单边缺失时用同侧
+    全局均值替代,每对都能配对(用户指示 12-07;严配对要求对级
+    AND,路由专家命中率 2.3% 下 0 目标)。
+
+    rows: [r0_valid, r0_repeat, r1_valid, r1_repeat, ...](None=缺失)
+    返回:Δa (K,) 或 None(某侧完全无统计)。"""
+    n_pairs = len(rows) // 2
+    valids = [rows[2 * i] for i in range(n_pairs) if rows[2 * i] is not None]
+    repeats = [rows[2 * i + 1] for i in range(n_pairs)
+               if rows[2 * i + 1] is not None]
+    if not valids or not repeats:
+        return None
+    v_mean = torch.stack(valids).mean(0)
+    r_mean = torch.stack(repeats).mean(0)
+    diffs = []
+    for i in range(n_pairs):
+        v = rows[2 * i] if rows[2 * i] is not None else v_mean
+        r = rows[2 * i + 1] if rows[2 * i + 1] is not None else r_mean
+        diffs.append(r - v)
+    return torch.stack(diffs).mean(0)
+
+
 def decode_vq2_fast(cb, pk, ods, n_out, n_in):
     """cb (N/32,K/32,16,2) pk (N/32,K/16,16,8) ods (N,) → (N,K) fp32。"""
     lut = cb.float()                                    # (N32,K32,16,2)
@@ -365,10 +388,11 @@ def main():
                            # shared 每 token 都命中,Δa 统计偏稳,
                            # q 系统性偏高,是打分偏差而非真实重复主因
             rows_tu = [d.get(key).get("tu") for d in layer_w2]
-            x, pm = gather(rows_tu)
-            if x is None:
-                continue
-            da = paired_diff(x, pm)
+            # 用户指示(12-07):seq0(valid)与 seq1(repeat)采集的专家
+            # 不一致时也尝试配对——单边缺失用同侧全局均值替代,
+            # 不再要求"对级 AND"(路由专家命中率仅 2.3%,严配对
+            # 会 0 目标;25k token 长序列下也实测凑不齐)。
+            da = paired_diff_loose(rows_tu)
             if da is None:
                 continue
             W2 = w2s[key]
