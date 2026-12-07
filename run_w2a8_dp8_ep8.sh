@@ -91,9 +91,15 @@ COMMON=(
 )
 
 case "$MODE" in
-  graph)          # prefill eager + decode B1 整图;batch>1 自动落 eager(混合执行)
-    COMMON+=(--max-num-seqs "$MAX_SEQS"
-      --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1], "max_cudagraph_capture_size": 1, "cudagraph_num_of_warmups": 1}')
+  graph)          # prefill eager + decode 捕图。GS32 双重约束:
+                  #   ① config 校验 capture_sizes 末尾 = max_num_seqs × query_width;
+                  #   ② OP2 整图行容量硬编码 8(DEFAULT_GRAPH_ROW_CAPACITY,
+                  #     捕图 batch>8 直接 RuntimeError)。
+                  # → graph 模式 MAX_SEQS 必须 ≤8(默认 8),捕 [1,N]。
+    gseqs=$MAX_SEQS
+    [ "$gseqs" -gt 8 ] && gseqs=8
+    COMMON+=(--max-num-seqs "$gseqs"
+      --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, '$gseqs'], "max_cudagraph_capture_size": '$gseqs', "cudagraph_num_of_warmups": 1}')
     ;;
   eager)          # 全 eager:内核走 serial 路径(enforce_eager + 图模式 NONE)
     COMMON+=(--max-num-seqs "$MAX_SEQS" --enforce-eager)
