@@ -516,6 +516,8 @@ def phase_edit(args):
             base, field = k.rsplit(".", 1)
             parts = base.split(".")
             proj = parts[-1]
+            if proj not in ("w13", "w2"):   # 仅路由专家投影进计数/清单
+                continue
             is_mx = field in ("weight", "scale")
             counts[f"{proj}_{'mxfp4' if is_mx else 'vq'}"] += 1
             if is_mx and len(parts) > 4 and parts[2] == "experts":
@@ -531,9 +533,10 @@ def phase_edit(args):
                         if key != "shared" else
                         f"layers.{li}.ffn.shared_experts.w2")
 
-                # 判断当前格式
+                # 判断当前格式(VQ2 / MXFP4 / BF16 原精度)
                 is_vq2 = f"{base}.codebooks" in tensors
-                fmt = "VQ2" if is_vq2 else "MXFP4"
+                is_bf16 = f"{base}.scale" not in tensors
+                fmt = "VQ2" if is_vq2 else ("BF16" if is_bf16 else "MXFP4")
 
                 # ---------- 第 1 步:反量化到 W16(BF16) ----------
                 if is_vq2:
@@ -544,6 +547,13 @@ def phase_edit(args):
                     n_in = pk.shape[1] * 16  # K/16 * 16 = K
                     W_dense = decode_vq2(cb, pk, ods, n_out, n_in)
                     logger.info("  %s: VQ2 → W16 (%dx%d)",
+                                base.split(".")[-2], n_out, n_in)
+                elif is_bf16:
+                    # 源 v3 的 shared expert / non-routed 是 BF16 原精度
+                    # (FP8 转换在 repack 阶段)——直接取,无解码。
+                    W_dense = tensors[f"{base}.weight"].float()
+                    n_out, n_in = W_dense.shape
+                    logger.info("  %s: BF16 原精度 (%dx%d)",
                                 base.split(".")[-2], n_out, n_in)
                 else:
                     codes = tensors[f"{base}.weight"]
@@ -582,6 +592,13 @@ def phase_edit(args):
                     tensors[f"{base}.packed_indices"] = new_pk
                     tensors[f"{base}.out_dim_scale"] = new_ods
                     logger.info("  %s: W16 → VQ2(Hessian 重新量化)",
+                                base.split(".")[-2])
+                elif is_bf16:
+                    # BF16 原精度:直接覆盖 weight(无需重量化;
+                    # repack 阶段会对 shared 做统一 FP8 转换)
+                    tensors[f"{base}.weight"] = W_edit.to(
+                        tensors[f"{base}.weight"].dtype)
+                    logger.info("  %s: W16 → BF16(直接覆盖)",
                                 base.split(".")[-2])
                 else:
                     # MXFP4 路径:直接重新编码(无 Hessian)
