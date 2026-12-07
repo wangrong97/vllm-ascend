@@ -267,7 +267,11 @@ $WEIGHTS/quant/dsv4-final-ct32x32-rowfp8-block32-abs/logs/shard1.log" \
 # ------------------------------ 服务起停 + 对话验证 ---------------------------
 serve_up() {
     gate_npu
-    MODEL=$1 PORT=$PORT MODE=graph MAX_SEQS=64 \
+    # 2026-12-07 实测:graph 模式(任一 capture 档)在 GS32 fresh-prefill
+    # warmup 必炸(dsa_v1 DSA_METADATA_BUFFER_SIZE=1024 硬编码,4096-token
+    # 假 batch 的 sas_metadata 长 2048)。eager+64 是 16:36-21:04 实证形态
+    # (S4 对话验证 ✓ + S3 4 对 128k 探针采样 ✓)。DSA buffer 动态化前用 eager。
+    MODEL=$1 PORT=$PORT MODE=eager MAX_SEQS=64 \
         setsid nohup bash "$VQ_REPO/run_w2a8_dp8_ep8.sh" \
         > "$STATE/serve_$(date +%H%M).log" 2>&1 &
     local wv=0

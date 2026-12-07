@@ -91,13 +91,14 @@ COMMON=(
 )
 
 case "$MODE" in
-  graph)          # prefill eager + decode 捕图。GS32 双重约束:
-                  #   ① config 校验 capture_sizes 末尾 = max_num_seqs × query_width;
-                  #   ② OP2 整图行容量硬编码 8(DEFAULT_GRAPH_ROW_CAPACITY,
-                  #     捕图 batch>8 直接 RuntimeError)。
-                  # → graph 模式 MAX_SEQS 必须 ≤8(默认 8),捕 [1,N]。
+  graph)          # ⚠️ 当前不可用(2026-12-07 实测 64/32/8 三档全失败):
+                  # GS32 fresh-prefill warmup(worker.py profile_prefill_latency)
+                  # 的 4096-token 假 batch 产生 2048 长 DSA metadata,超出
+                  # dsa_v1.py DSA_METADATA_BUFFER_SIZE=1024 硬编码 → RuntimeError,
+                  # 与 max_num_seqs/capture 大小无关。修 DSA buffer 动态化后方可启用。
+                  # (GS32 校验本身允许 max_num_seqs≤64,此档位配置无误。)
     gseqs=$MAX_SEQS
-    [ "$gseqs" -gt 8 ] && gseqs=8
+    [ "$gseqs" -gt 64 ] && gseqs=64
     COMMON+=(--max-num-seqs "$gseqs"
       --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, '$gseqs'], "max_cudagraph_capture_size": '$gseqs', "cudagraph_num_of_warmups": 1}')
     ;;
