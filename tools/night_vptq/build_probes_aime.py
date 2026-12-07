@@ -40,7 +40,15 @@ def chat(port, prompt, max_tokens=4096, temperature=1.0, n=1):
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:
         d = json.loads(r.read())
-    return [c["message"]["content"] or "" for c in d["choices"]]
+    # thinking 模型:overthinking 差异主要在思考过程(reasoning),
+    # 最终答案(content)普遍正常收敛 —— 配对必须含 reasoning(12-07 教训:
+    # 只取 content 时 probe 1 为空对、其余信号弱,S7 长度检查会挂)
+    outs = []
+    for c in d["choices"]:
+        m = c["message"]
+        text = (m.get("reasoning") or "") + "\n" + (m.get("content") or "")
+        outs.append(text)
+    return outs
 
 
 def loop_signature(t: str) -> bool:
@@ -67,14 +75,38 @@ def main():
         probs.append(probs[-1] if probs else "Prove: sum 1..n = n(n+1)/2.")
 
     pairs, weak = [], 0
+    extra = load_questions(a.aime_arrow, a.pairs + 4)[a.pairs:]
+    # 逐题落盘断点(环境 killer ~20min 周期;12-07 重采被杀后从头来的教训)
+    import os
+    done_path = a.out + ".partial"
+    done = {}
+    if os.path.exists(done_path):
+        done = json.load(open(done_path, encoding="utf-8"))
     for i, q in enumerate(probs):
+        if str(i) in done:
+            pairs.append(done[str(i)])
+            print(f"[probe {i}] 已有断点,跳过")
+            continue
         outs = sorted(chat(a.port, q, n=a.samples), key=len)
         valid, repeat = outs[0], outs[-1]
+        # 空对防御(全部截断在 reasoning 起步段):换下一备选题重采
+        tries = 0
+        while len(valid) < 200 and tries < len(extra):
+            q2 = extra[tries]
+            tries += 1
+            outs = sorted(chat(a.port, q2, n=a.samples), key=len)
+            valid, repeat = outs[0], outs[-1]
+            q = q2
+        if len(valid) < 200:
+            print(f"[probe {i}] 警告: 备选题耗尽仍过短 valid={len(valid)}")
         if not loop_signature(repeat):
             weak += 1
         pairs.append({"prefix": q, "valid": valid, "repeat": repeat})
+        done[str(i)] = pairs[-1]
+        json.dump(done, open(done_path, "w", encoding="utf-8"),
+                  ensure_ascii=False)
         print(f"[probe {i}] valid {len(valid)} / repeat {len(repeat)} chars "
-              f"loop={loop_signature(repeat)}")
+              f"loop={loop_signature(repeat)}", flush=True)
 
     json.dump({"pairs": pairs},
               open(a.out, "w", encoding="utf-8"), ensure_ascii=False)

@@ -31,6 +31,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 
 import torch
@@ -101,26 +102,30 @@ def decode_vq2(cb, pk, ods, n_out, n_in):
     cb:  codebooks (N/32, K/32, 16, 2) fp8_e4m3
     pk:  packed_indices (N/32, K/16, 16, 8) uint8
     ods: out_dim_scale (N,) uint64(低32位 = fp32 位型)
-    """
-    # 解包索引(每字节两个 4-bit,低 nibble = 偶数列)
-    b = pk.long()
-    idx_g = torch.stack([b & 0xF, b >> 4], dim=-1).reshape(
-        *pk.shape[:-1], 16)  # (N/32, K/16, 16, 16列)
 
+    spec 3.1 竖条约定(与 native DecodeW2Lut 一致):字节 (k16, ki, b) 的
+    低 nibble 查行对 2b(行 4b..4b+1)、高 nibble 查行对 2b+1(行
+    4b+2..4b+3),列 j = 16*k16 + ki。
+    """
     # 解码 out_dim_scale → fp32
     scale = (ods & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
 
-    # 逐 tile 查表
+    b = pk.long()
+    lo = b & 0xF
+    hi = b >> 4
     out = torch.empty(n_out, n_in, dtype=torch.float32)
     for n in range(pk.shape[0]):            # N/32
-        for k_t in range(n_in // TILE):     # K/32
-            # 取该 tile 的索引(K/16 组 × 16 行 × 16 列 → 16 行 × 32 列)
-            ii = torch.cat([idx_g[n, 2 * k_t], idx_g[n, 2 * k_t + 1]],
-                           dim=1)            # (16, 32)
-            vals = cb[n, k_t].float()[ii]   # (16, 32, 2)
+        for k16 in range(pk.shape[1]):      # K/16
+            lut = cb[n, k16 // 2].float()   # (16 码字, 2)
+            v_lo = lut[lo[n, k16]]          # (ki, b, 2)
+            v_hi = lut[hi[n, k16]]
+            tile = torch.empty(TILE, 16)
+            tile[0::4] = v_lo[:, :, 0].t()  # (b, ki)
+            tile[1::4] = v_lo[:, :, 1].t()
+            tile[2::4] = v_hi[:, :, 0].t()
+            tile[3::4] = v_hi[:, :, 1].t()
             out[n * TILE:(n + 1) * TILE,
-                k_t * TILE:(k_t + 1) * TILE] = \
-                vals.permute(0, 2, 1).reshape(TILE, TILE)
+                16 * k16:16 * k16 + 16] = tile
 
     return out * scale[:, None]
 
@@ -181,19 +186,22 @@ def requantize_vq2(W_edit, hess_diag, n_out, n_in):
             # 分配索引(最近邻)
             dist = torch.cdist(flat, k_centers)  # (512, 16)
             idx = dist.argmin(dim=1)  # (512,)
-            # 重排为 (16 vec, 32 cols) → 打包为 (16, 16) bytes
-            idx2 = idx.reshape(TILE, TILE // V).permute(
-                1, 0)  # (16, 32)
-            # 打包:每字节两个 4-bit
-            lo = idx2[:, 0::2]
-            hi = idx2[:, 1::2]
-            byte = (lo | (hi << 4)).to(torch.uint8)  # (16, 16)
-            # 写入正确的 K/16 组位置
-            for g in range(2):
-                all_pk[n, k * 2 + g] = byte[:, g * 8:(g + 1) * 8]
+            # 重排为 (32 cols, 16 vec) → spec 3.1 竖条打包
+            # flat 按 (col 外层, vec 内层) 排列,reshape 直接恢复
+            idx2 = idx.reshape(TILE, TILE // V)  # (32, 16):列 × 行对
+            # 字节 [half, ki, b]:低 nibble = 行对 2b、高 nibble = 行对
+            # 2b+1;列 j = 16*half + ki(一字节覆盖同列连续 4 行)
+            lo = idx2[:, 0::2]                     # (32, 8) 行对 0,2,…
+            hi = idx2[:, 1::2]                     # (32, 8) 行对 1,3,…
+            byte = (lo | (hi << 4)).to(torch.uint8).reshape(
+                2, 16, 8)                          # (half, ki, b)
+            for half in range(2):
+                all_pk[n, k * 2 + half] = byte[half]
 
-    # 3) out_dim_scale 编码
-    ods = (row_scale.view(torch.int32).to(torch.int64) & 0xFFFFFFFF)
+    # 3) out_dim_scale 编码(scale13zero:FP32 位型低 13 位截断,
+    #    runtime vq2a8_gs32 ABI 硬校验,truncate 不进位)
+    ods = (row_scale.view(torch.int32).to(torch.int64)
+           & 0xFFFFFFFF & ~0x1FFF)
 
     return all_cb.to(torch.float8_e4m3fn), all_pk, ods
 
@@ -487,8 +495,7 @@ def phase_edit(args):
 
     if os.path.exists(args.output):
         raise SystemExit(f"{args.output} 已存在;请用全新目录")
-    os.makedirs(os.path.join(args.output, "vq2_mixed_gs32"))
-    os.makedirs(os.path.join(args.output, "rest"))
+    os.makedirs(args.output)
 
     edit_layers = {}
     for t in sel:
@@ -502,7 +509,7 @@ def phase_edit(args):
 
     for f_ in layer_files:
         li = int(f_[len("layer_"):].split(".")[0])
-        rel = f"vq2_mixed_gs32/{f_}"
+        rel = f_   # 1103 平铺布局:顶层 layer_NN.safetensors
         tensors = load_file(os.path.join(args.ckpt, f_))
         ej = {"w13_mxfp4": [], "w2_mxfp4": []}
         for k in list(tensors):
@@ -596,34 +603,32 @@ def phase_edit(args):
         experts_json[str(li)] = ej
         del tensors
 
-    # sidecars
-    for f_ in ("config.json", "quant.json",
-               "model.safetensors.index.json", "experts.json",
+    # sidecars(1103 布局:全局张量在 non_routed.safetensors,
+    # 不写 quant.json;编辑不涉及全局张量,整文件复制)
+    for f_ in ("non_routed.safetensors", "config.json",
                "generation_config.json", "tokenizer.json",
-               "tokenizer_config.json"):
+               "tokenizer_config.json", "experts.json"):
         p = os.path.join(args.ckpt, f_)
         if os.path.exists(p):
-            os.system(f"cp '{p}' '{args.output}/'")
+            shutil.copy(p, os.path.join(args.output, f_))
     idx_old = json.load(open(os.path.join(
         args.ckpt, "model.safetensors.index.json")))["weight_map"]
     for k, v in idx_old.items():
-        if k not in idx_out and v.startswith("rest/"):
+        if k not in idx_out:
             idx_out[k] = v
     json.dump({"metadata": {"total_size": 0}, "weight_map": idx_out},
               open(os.path.join(args.output,
                                 "model.safetensors.index.json"), "w"))
-    q = json.load(open(os.path.join(args.ckpt, "quant.json")))
-    json.dump(q, open(os.path.join(args.output, "quant.json"), "w"),
-              indent=1)
-    logger.info("完成 → %s(格式保持不变)。serve 用该目录重启 vllm 即生效",
+    logger.info("完成 → %s(1103 平铺布局,格式保持不变)。",
                 args.output)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("phase", choices=["measure", "edit", "all"])
-    p.add_argument("--src", required=True,
-                   help="吸收版 BF16 源目录")
+    p.add_argument("--src",
+                   help="吸收版 BF16 源目录(measure 用;量化域 measure"
+                        " 已由 quant_measure.py 取代,edit 不需要)")
     p.add_argument("--ckpt", help="vq2a8 source-v3 checkpoint(编辑用)")
     p.add_argument("--probes", help="4 对探针 JSON(测量用)")
     p.add_argument("--hessian-dir",

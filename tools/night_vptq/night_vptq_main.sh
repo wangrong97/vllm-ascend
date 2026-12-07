@@ -40,7 +40,7 @@ V3_DIR=$WEIGHTS/quant/dsv4-final-ct32x32-vq2a8-block32-v3
 # 部署权重(repack 产物:专家 scale13zero + rest W8A8)—— S2 起服用这份,
 # 不能直接用 V3_DIR(源 v3 的 rest 是 BF16 且 scale 未截断;2026-12-05 夜
 # S2 对 V3_DIR 起 23 次全败的根因之一)
-DEPLOY_DIR=$WEIGHTS/DeepSeek-V4-Flash-vptq-final-block32-vq2a8
+DEPLOY_DIR=$WEIGHTS/DeepSeek-V4-Flash-0731-vptq-final-block32-vq2a8
 OT_V3=$WEIGHTS/dsv4-ot-edited-v3
 BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
@@ -364,6 +364,12 @@ s2_serve_verify() {
 # ------------------------------ S3:探针(离线 aime25 题 prompt) ---------------
 s3_probes() {
     [ -f "$STATE/s3.done" ] && { log "S3 done(skip)"; return 0; }
+    # 断点续跑场景:S2 done(skip)不起服,但服务可能已被 killer 杀掉
+    # (2026-12-07 16:00 秒败教训)→ S3 采样前先确保量化服务活着
+    if ! curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q '"id"'; then
+        log "S3: 量化服务不在(S2 skip 续跑),重起"
+        serve_and_verify "$DEPLOY_DIR" s3 || { log "S3 起服失败"; return 1; }
+    fi
     log "S3: 构造 overthinking 探针(离线 aime25 题 + 服务采样配对)"
     python3 "$VQ_REPO/tools/night_vptq/build_probes_aime.py" \
         --aime-arrow "$AIME25_ARROW" --port "$PORT" --out "$PROBES" \
@@ -375,6 +381,12 @@ s3_probes() {
 # ------------------------------ S4:量化评测(gpqa+aime25 ×5) ------------------
 s4_eval_quant() {
     [ -f "$STATE/s4.done" ] && { log "S4 done(skip)"; return 0; }
+    # 断点续跑场景:服务可能不在(S3 skip/被 killer 杀;2026-12-07 16:34 教训
+    # 同 S3)→ 评测前先确保量化服务活着
+    if ! curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q '"id"'; then
+        log "S4: 量化服务不在,重起"
+        serve_and_verify "$DEPLOY_DIR" s4 || { log "S4 起服失败"; return 1; }
+    fi
     log "S4: 量化评测(gpqa+aime25,repeats=$REPEATS,thinking)"
     # 评测阶段:超时 2h(thinking 模式下长生成可能 >20min 无 stdout)
     # GUARD_LOGS 盯 evalscope 的预测输出目录(有新文件 = 有进展)
@@ -435,13 +447,25 @@ s7_overthinking() {
     [ -f "$STATE/s7.done" ] && { log "S7 done(skip)"; return 0; }
     [ -f "$PROBES" ] || { log "S7: 缺探针(先过 S3)"; return 1; }
     gate_npu
-    log "S7: p50c 挂载(measure 稠密源 + edit 保持原格式 → $OT_V3)"
-    VPTQ_REPO=$VPTQ_REPO guard_run s7 \
-        python3 "$VQ_REPO/tools/overthinking/p50c_apply.py" all \
-        --src "$DENSE_SRC" --ckpt "$V3_DIR" --probes "$PROBES" \
+    stop_services
+    # S7 分两步(2026-12-07 用户指示):
+    #   measure 在 DEPLOY 量化权重域采集(与 S4 评测同一份权重,激活/残差
+    #   统计反映量化模型真实内部状态);edit 打分直接用 measure 产物。
+    #   反量化前向 ~1h(逐层反量化 8 序列 prefill),guard 放宽到 3h。
+    log "S7: 量化域 measure(DEPLOY 反量化前向采集探针统计)"
+    GUARD_TIMEOUT_SEC=10800 \
+    GUARD_LOGS="$RUN_DIR/ot_work" \
+        guard_run s7m python3 "$VQ_REPO/tools/overthinking/quant_measure.py" \
+        --deploy "$DEPLOY_DIR" --probes "$PROBES" \
+        --work "$RUN_DIR/ot_work" --device npu \
+        || { log "S7 measure 失败"; return 1; }
+    log "S7: p50c edit(量化域 score → 编辑写回 → $OT_V3)"
+    VPTQ_REPO=$VPTQ_REPO GUARD_TIMEOUT_SEC=10800 \
+        guard_run s7 python3 "$VQ_REPO/tools/overthinking/p50c_apply.py" edit \
+        --ckpt "$V3_DIR" \
         --hessian-dir "$HESSIAN_DIR" \
-        --work "$RUN_DIR/ot_work" --output "$OT_V3" --device npu \
-        || { log "S7 失败"; return 1; }
+        --work "$RUN_DIR/ot_work" --output "$OT_V3" \
+        || { log "S7 edit 失败"; return 1; }
     # S7.5:编辑后权重必须通过对话验证才能进评测
     verify_weights_gate "$OT_V3" edited || return 1
     touch "$STATE/s7.done"; log "S7 完成(含验证):$OT_V3"
