@@ -37,6 +37,10 @@ DENSE_SRC=$WEIGHTS/DeepSeek-V4-Flash-0731-bf16-absorbed-block32   # 分块32 abs
 ABSORBED_CKPT=$WEIGHTS/DeepSeek-V4-Flash-0731-bf16-absorbed-block32
 HESSIAN_DIR=$WEIGHTS/hessians/DeepSeek-V4-Flash-calibR9-block32-rot   # 分块32吸收域采集(落盘即RᵀHR)
 V3_DIR=$WEIGHTS/quant/dsv4-final-ct32x32-vq2a8-block32-v3
+# 部署权重(repack 产物:专家 scale13zero + rest W8A8)—— S2 起服用这份,
+# 不能直接用 V3_DIR(源 v3 的 rest 是 BF16 且 scale 未截断;2026-12-05 夜
+# S2 对 V3_DIR 起 23 次全败的根因之一)
+DEPLOY_DIR=$WEIGHTS/DeepSeek-V4-Flash-vptq-final-block32-vq2a8
 OT_V3=$WEIGHTS/dsv4-ot-edited-v3
 BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
@@ -336,10 +340,10 @@ s2_serve_verify() {
     while true; do
         attempt=$((attempt+1))
         stop_services
-        if serve_up "$V3_DIR"; then
+        if serve_up "$DEPLOY_DIR"; then
             if dialog_ok; then
-                log "S2: 对话验证通过(attempt $attempt,$V3_DIR)"
-                echo "$V3_DIR" > "$STATE/served_model.txt"
+                log "S2: 对话验证通过(attempt $attempt,$DEPLOY_DIR)"
+                echo "$DEPLOY_DIR" > "$STATE/served_model.txt"
                 touch "$STATE/s2.done"
                 return 0
             fi
@@ -412,7 +416,7 @@ s6_compare() {
     {
         echo "# 夜间对比报告(量化 vs 基线;gpqa+aime25 ×${REPEATS},thinking,t=1)"
         echo "- 生成:$(date '+%F %T')"
-        echo "- 量化服务模型:$V3_DIR"
+        echo "- 量化服务模型:$DEPLOY_DIR"
         echo
         echo "## 原始报告位置"
         echo "- 量化:$RUN_DIR/accuracy_quant/"

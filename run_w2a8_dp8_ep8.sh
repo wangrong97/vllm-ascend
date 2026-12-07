@@ -51,7 +51,7 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_BREAKABLE_CUDAGRAPH=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
-MODEL=${MODEL:-/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103}
+MODEL=${MODEL:-/mnt/share/w00608002/weights/DeepSeek-V4-Flash-vptq-final-block32-vq2a8}
 PORT=${PORT:-9000}
 MODE=${MODE:-graph}   # graph=prefill eager + decode 图B1/大并发自动落 eager;eager=全 eager
 MAX_TOKENS=${MAX_TOKENS:-4096}   # prefill 分块(eager 段的吞吐旋钮)
