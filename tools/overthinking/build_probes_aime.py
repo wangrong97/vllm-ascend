@@ -6,8 +6,9 @@ prompt 源:vq2a8-eval-data 离线包的 aime25 arrow(HF datasets 缓存格式,
 与评测同一数据);配对由量化服务采样产生(p50c 算法固有输入):
   * 同一 prefix 采样 4 条续写(temperature 1.0);
   * 最短且正常收尾 → valid;
-  * 最长且带循环签名(尾部 ngram 重复)→ repeat;无循环签名时仍取最长
-    (退化长度对比,报告标注)。
+  * 最长 → repeat;**判据 = 长度差分:最长 ≥ 最短 × 1.3 才记为有效
+    探针对**(量化 overthinking 的直接表现就是输出变长;不满足则换备选题
+    重采,耗尽仍记录并标注弱对)。
 """
 
 import argparse
@@ -51,13 +52,18 @@ def chat(port, prompt, max_tokens=4096, temperature=1.0, n=1):
     return outs
 
 
-def loop_signature(t: str) -> bool:
-    tail = t[-200:]
-    for k in range(8, 40):
-        frag = tail[-k:]
-        if len(frag) >= 8 and tail.count(frag) >= 3:
-            return True
-    return False
+LENGTH_RATIO_THRESHOLD = 1.3   # 最长 ≥ 最短×1.3 → 有效探针对(用户指示 12-07)
+
+
+def length_ratio_ok(valid: str, repeat: str) -> bool:
+    """探针对判据:最长输出 token(长度代理)超出最短 30% 即记录。
+
+    替代原循环签名判据——量化 overthinking 的直接表现就是输出变长,
+    循环签名常不出现(循环率低),而长度差分在每题采样里稳定可见。
+    """
+    if len(valid) == 0:
+        return False
+    return len(repeat) >= len(valid) * LENGTH_RATIO_THRESHOLD
 
 
 def main():
@@ -89,28 +95,33 @@ def main():
             continue
         outs = sorted(chat(a.port, q, n=a.samples), key=len)
         valid, repeat = outs[0], outs[-1]
-        # 空对防御(全部截断在 reasoning 起步段):换下一备选题重采
+        # 防御:valid 过短(全部截断在 reasoning 起步段)或长度差 <30%
+        # → 换下一备选题重采(用户指示:差 30% 才记为有效探针对)
         tries = 0
-        while len(valid) < 200 and tries < len(extra):
+        while (len(valid) < 200 or not length_ratio_ok(valid, repeat)) \
+                and tries < len(extra):
             q2 = extra[tries]
             tries += 1
             outs = sorted(chat(a.port, q2, n=a.samples), key=len)
             valid, repeat = outs[0], outs[-1]
             q = q2
+        ratio = len(repeat) / max(len(valid), 1)
         if len(valid) < 200:
             print(f"[probe {i}] 警告: 备选题耗尽仍过短 valid={len(valid)}")
-        if not loop_signature(repeat):
+        if not length_ratio_ok(valid, repeat):
             weak += 1
+            print(f"[probe {i}] 警告: 长度差 {ratio:.2f} < 1.30,仍记录"
+                  f"(备选题耗尽)")
         pairs.append({"prefix": q, "valid": valid, "repeat": repeat})
         done[str(i)] = pairs[-1]
         json.dump(done, open(done_path, "w", encoding="utf-8"),
                   ensure_ascii=False)
         print(f"[probe {i}] valid {len(valid)} / repeat {len(repeat)} chars "
-              f"loop={loop_signature(repeat)}", flush=True)
+              f"ratio={ratio:.2f}", flush=True)
 
     json.dump({"pairs": pairs},
               open(a.out, "w", encoding="utf-8"), ensure_ascii=False)
-    print(f"probes → {a.out}(循环签名缺失 {weak}/{len(pairs)} 对)")
+    print(f"probes → {a.out}(长度差 <1.30 的弱对 {weak}/{len(pairs)})")
 
 
 if __name__ == "__main__":

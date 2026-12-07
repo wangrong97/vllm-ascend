@@ -517,7 +517,7 @@ def phase_edit(args):
             parts = base.split(".")
             proj = parts[-1]
             is_mx = field in ("weight", "scale")
-            counts[f"{proj}_{'mxfp4' if is_mx else 'vq2'}"] += 1
+            counts[f"{proj}_{'mxfp4' if is_mx else 'vq'}"] += 1
             if is_mx and len(parts) > 4 and parts[2] == "experts":
                 ej[f"{proj}_mxfp4"].append(int(parts[3]))
 

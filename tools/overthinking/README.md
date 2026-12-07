@@ -18,7 +18,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `build_probes_aime.py` | S3:离线 aime25 题 × 量化服务采样 4 条 → valid/repeat 配对 → probes.json |
+| `build_probes_aime.py` | S3:离线 aime25 题 × 量化服务采样 4 条 → valid/repeat 配对 → probes.json(判据:最长 ≥ 最短 × 1.3) |
 | `quant_measure.py` | S7-measure:DEPLOY 逐层反量化 BF16 前向,采激活/残差统计 + 打分 → probe_stats.pt + score.json |
 | `p50c_apply.py` | S7-edit:按 score.json 编辑 w2,保持原格式(spec 3.1 VQ2 / MXFP4)写回 → OT_V3 |
 
@@ -35,7 +35,8 @@ python3 $OT/build_probes_aime.py \
 #   产物:probes.json — 4 对 {prefix, valid, repeat}
 #   行为:每题采样 4 条(temperature 1.0,max_tokens 4096),
 #        文本 = reasoning + content;最短→valid,最长→repeat;
-#        空对自动换备选题重采;逐题落盘断点(probes.json.partial)。
+#        判据:最长 ≥ 最短 × 1.3 才记为有效对(否则换备选题重采,
+#        耗尽仍记录并标注弱对);逐题落盘断点(probes.json.partial)。
 
 # ---- 2) S7-measure 量化域采集(无需服务,直接读 DEPLOY)----
 python3 $OT/quant_measure.py \
