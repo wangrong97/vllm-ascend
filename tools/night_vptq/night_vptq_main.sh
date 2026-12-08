@@ -44,7 +44,7 @@ DEPLOY_DIR=$WEIGHTS/DeepSeek-V4-Flash-0731-vptq-final-block32-vq2a8
 OT_V3=$WEIGHTS/dsv4-ot-edited-v3
 # S8 起服用 deploy 版(repack 后 W8A8,与 S4 的 DEPLOY 同构,对照公平;
 # v3 源的 rest 是 BF16 未量化,口径不同)。S7 产物 12-07 另一台机器完成。
-OT_DEPLOY=$WEIGHTS/dsv4-ot-edited-deploy
+OT_DEPLOY=$WEIGHTS/DeepSeek-V4-Flash-0731-vptq-final-block32-vq2a8-edited-deploy
 BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
 PROBES=$RUN_DIR/probes.json
