@@ -387,7 +387,7 @@ def main():
                 continue   # 用户指示(12-07):只在路由专家中选择;
                            # shared 每 token 都命中,Δa 统计偏稳,
                            # q 系统性偏高,是打分偏差而非真实重复主因
-            rows_tu = [d.get(key).get("tu") for d in layer_w2]
+            rows_tu = [(d.get(key) or {}).get("tu") for d in layer_w2]
             # 用户指示(12-07):seq0(valid)与 seq1(repeat)采集的专家
             # 不一致时也尝试配对——单边缺失用同侧全局均值替代,
             # 不再要求"对级 AND"(路由专家命中率仅 2.3%,严配对

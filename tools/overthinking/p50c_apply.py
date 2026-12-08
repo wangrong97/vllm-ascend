@@ -199,9 +199,10 @@ def requantize_vq2(W_edit, hess_diag, n_out, n_in):
                 all_pk[n, k * 2 + half] = byte[half]
 
     # 3) out_dim_scale 编码(scale13zero:FP32 位型低 13 位截断,
-    #    runtime vq2a8_gs32 ABI 硬校验,truncate 不进位)
-    ods = (row_scale.view(torch.int32).to(torch.int64)
-           & 0xFFFFFFFF & ~0x1FFF)
+    #    runtime vq2a8_gs32 ABI 硬校验,truncate 不进位;
+    #    dtype 必须 U64——repack 契约校验,12-07 实锤 I64 被拒)
+    ods = ((row_scale.view(torch.int32).to(torch.int64)
+            & 0xFFFFFFFF & ~0x1FFF).to(torch.uint64))
 
     return all_cb.to(torch.float8_e4m3fn), all_pk, ods
 
@@ -272,6 +273,25 @@ def load_hessian_diagonal(hessian_dir, layer, expert_key, n_in):
 # =========================================================================
 # 配对数学
 # =========================================================================
+def _paired_diff_loose(rows):
+    """宽松配对差分(与 quant_measure.paired_diff_loose 同源):
+    seq 奇偶对单边缺失时用同侧全局均值替代,每对都能配对。"""
+    n_pairs = len(rows) // 2
+    valids = [rows[2 * i] for i in range(n_pairs) if rows[2 * i] is not None]
+    repeats = [rows[2 * i + 1] for i in range(n_pairs)
+               if rows[2 * i + 1] is not None]
+    if not valids or not repeats:
+        return None
+    v_mean = torch.stack(valids).mean(0)
+    r_mean = torch.stack(repeats).mean(0)
+    diffs = []
+    for i in range(n_pairs):
+        v = rows[2 * i] if rows[2 * i] is not None else v_mean
+        r = rows[2 * i + 1] if rows[2 * i + 1] is not None else r_mean
+        diffs.append(r - v)
+    return torch.stack(diffs).mean(0)
+
+
 def paired_diff(x, pm=None):
     d = x[1::2] - x[0::2]
     if pm is not None:
@@ -572,10 +592,12 @@ def phase_edit(args):
                 # ---------- 第 2 步:计算编辑 ----------
                 # stats["w2"][seq] = {layer: {expert: {tu,ts,...}}}(12-07 修:
                 # 原版多取一层 "w2" 触发 KeyError)
-                rows_ts = [s.get(li, {}).get(key, {}).get("ts")
+                rows_ts = [(s.get(li, {}).get(key) or {}).get("ts")
                            for s in stats["w2"]]
-                x, pm = gather(rows_ts)
-                da_ts = paired_diff(x, pm)
+                # 与 quant_measure 一致的宽松配对(12-07):单边缺失
+                # 用同侧全局均值替代,不要求对级 AND(路由专家命中率
+                # 2.3%,严配对凑不齐 → da_ts 为 None 崩)。
+                da_ts = _paired_diff_loose(rows_ts)
                 if da_ts is None or da_ts.numel() != W_dense.shape[1]:
                     da_ts = torch.zeros(W_dense.shape[1])
                 proj_vec = u @ W_dense
