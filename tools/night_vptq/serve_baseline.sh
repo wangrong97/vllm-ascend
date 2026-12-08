@@ -1,6 +1,6 @@
 #!/bin/bash
 # 原始 0731 基线服务(官方原生 FP8/FP4 格式,非 vq2a8)。
-# 参考 BF16 线官方配置:max-num-seqs 64 / FULL_DECODE_ONLY / 异步 / block 128;
+# 2026-12-08 对齐 graph+32 全线(原 64/capture None;见 main.sh serve_up 注释);
 # 不开 MTP(与量化侧同口径,避免投机解码干扰对比公平性)。
 set -u
 export OMP_PROC_BIND=false
