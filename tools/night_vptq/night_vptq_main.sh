@@ -319,14 +319,14 @@ serve_and_verify() {   # $1=model $2=tag
 }
 
 # ------------------------------ 评测(仓库 evalscope 套件) --------------------
-run_eval() {   # $1=target(vq2a8|baseline) $2=tag(wrapper 已内置 vq2a8,不重复传)
-    local target=$1 tag=$2
+run_eval() {   # $1=target(vq2a8|baseline) $2=tag $3=datasets(默认 "gpqa aime25")
+    local target=$1 tag=$2 datasets=${3:-"gpqa aime25"}
     local runner=(bash tools/tests/run_vq2a8_evalscope_accuracy.sh)
     [ "$target" = baseline ] && \
         runner=(python3 -u tools/tests/run_evalscope_accuracy.py baseline)
     ( cd "$VQ_REPO" && "${runner[@]}" \
         --model dsv --base-url "http://127.0.0.1:$PORT" \
-        --datasets gpqa aime25 \
+        --datasets $datasets \
         --offline-data-dir "$EVAL_DATA" \
         --thinking \
         --temperature 1 --top-p 1 --seed 0 --repeats "$REPEATS" \
@@ -399,11 +399,13 @@ s4_eval_quant() {
         serve_and_verify "$DEPLOY_DIR" s4 || { log "S4 起服失败"; return 1; }
     fi
     log "S4: 量化评测(gpqa+aime25,repeats=$REPEATS,thinking)"
-    # 评测阶段:r1×(gpqa1980+aime30) 128k 实测约 4-7h(26 tok/s @32 并发)
-    # → 超时放宽到 8h(thinking 长生成可能 >20min 无 stdout,由 GUARD_LOGS 兜底)
+    # 评测阶段(2026-12-08 用户指示):aime 的 r1 已有结果(12-08 下午
+    # AIME 128k 对照实验,归档于 accuracy_quant/aime_r1_archive_20261208,
+    # 30/30 全对)—— S4 只补 gpqa ×3,不重跑 aime。
+    # gpqa 198×3 ≈ 1-2h,guard 8h 充裕。
     GUARD_TIMEOUT_SEC=28800 \
     GUARD_LOGS="$RUN_DIR/accuracy_quant" \
-        guard_run s4 run_eval vq2a8 quant || { stop_services; return 1; }
+        guard_run s4 run_eval vq2a8 quant gpqa || { stop_services; return 1; }
     stop_services
     touch "$STATE/s4.done"
 }
