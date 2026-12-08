@@ -49,9 +49,9 @@ BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
 PROBES=$RUN_DIR/probes.json
 PORT=${PORT:-9000}
-REPEATS=${REPEATS:-1}          # 2026-12-08 r5→r1:graph+32 实测 26 tok/s,
-                               # r5×gpqa1980 需 16h+(guard 必熔断,历史从未
-                               # 跑完的根因);先拿全量一轮,r 稳定性后续补
+REPEATS=${REPEATS:-3}          # 2026-12-08 定 r3(gpqa 实为 198 题非 1980,
+                               # 单组 684 题 ≈ 4.5-6h,guard 8h 内;三组总
+                               # ~10-15h,次日午前完成)
 CONCURRENCY=${CONCURRENCY:-64}
 MAX_TOKENS=${MAX_TOKENS:-131072}
 EVAL_WORKERS=$CONCURRENCY
