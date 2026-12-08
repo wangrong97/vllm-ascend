@@ -42,6 +42,9 @@ V3_DIR=$WEIGHTS/quant/dsv4-final-ct32x32-vq2a8-block32-v3
 # S2 对 V3_DIR 起 23 次全败的根因之一)
 DEPLOY_DIR=$WEIGHTS/DeepSeek-V4-Flash-0731-vptq-final-block32-vq2a8
 OT_V3=$WEIGHTS/dsv4-ot-edited-v3
+# S8 起服用 deploy 版(repack 后 W8A8,与 S4 的 DEPLOY 同构,对照公平;
+# v3 源的 rest 是 BF16 未量化,口径不同)。S7 产物 12-07 另一台机器完成。
+OT_DEPLOY=$WEIGHTS/dsv4-ot-edited-deploy
 BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
 PROBES=$RUN_DIR/probes.json
@@ -434,15 +437,18 @@ s6_compare() {
     [ -f "$STATE/s6.done" ] && { log "S6 done(skip)"; return 0; }
     log "S6: 对比归档"
     {
-        echo "# 夜间对比报告(量化 vs 基线;gpqa+aime25 ×${REPEATS},thinking,t=1)"
+        echo "# 夜间对比报告(量化 vs overthinking 编辑 vs 基线;gpqa+aime25 ×${REPEATS},thinking,t=1)"
         echo "- 生成:$(date '+%F %T')"
-        echo "- 量化服务模型:$DEPLOY_DIR"
+        echo "- 量化服务模型:$DEPLOY_DIR;编辑后:$OT_DEPLOY"
         echo
         echo "## 原始报告位置"
         echo "- 量化:$RUN_DIR/accuracy_quant/"
+        echo "- OverThinking 编辑后:$RUN_DIR/accuracy_edited/"
         echo "- 基线:$RUN_DIR/accuracy_base/"
+        echo "- 对比要点:quant ↔ edited 的 accuracy 与平均输出长度(overthinking 抑制效果);再对 baseline"
         echo "- 汇总(evalscope 报告 json,含 accuracy 与截断统计):"
-        for f in $(find "$RUN_DIR/accuracy_quant" "$RUN_DIR/accuracy_base" \
+        for f in $(find "$RUN_DIR/accuracy_quant" "$RUN_DIR/accuracy_edited" \
+                     "$RUN_DIR/accuracy_base" \
                      -name "*.json" 2>/dev/null | sort); do
             echo "  - $f"
         done
@@ -481,17 +487,13 @@ s7_overthinking() {
 
 s8_eval_edited() {
     [ -f "$STATE/s8.done" ] && { log "S8 done(skip)"; return 0; }
-    log "S8: 编辑后权重评测"
-    serve_and_verify "$OT_V3" s8 || return 1
-    GUARD_TIMEOUT_SEC=7200 \
+    log "S8: 编辑后权重评测(OT_DEPLOY,与 S4 同构 W8A8)"
+    serve_and_verify "$OT_DEPLOY" s8 || return 1
+    # r1 全量(gpqa+aime,128k)同 S4 规模 → guard 8h;编辑版输出预期更短
+    GUARD_TIMEOUT_SEC=28800 \
     GUARD_LOGS="$RUN_DIR/accuracy_edited" \
         guard_run s8 run_eval vq2a8 edited || { stop_services; return 1; }
     stop_services
-    {
-        echo; echo "## OverThinking 前后(同口径)"
-        echo "- 报告:量化 $RUN_DIR/accuracy_quant/ ↔ 编辑 $RUN_DIR/accuracy_edited/"
-        echo "- 对比要点:accuracy 与平均输出长度 / 截断数"
-    } >> "$RUN_DIR/REPORT.md"
     touch "$STATE/s8.done"
 }
 
@@ -516,18 +518,16 @@ s3_probes       || { stop_services; update_md "S3 探针构造失败"; exit 1; }
 update_md "S3 探针构造完成"
 s4_eval_quant   || { update_md "S4 量化评测失败"; exit 1; }
 update_md "S4 量化评测完成"
+# 2026-12-08 用户指示:S8 排在 S5 前(overthinking 对照优先于基线);
+# S7 产物已在(另一台机器 12-07 完成,s7.done 已 touch),不重跑。
+s8_eval_edited  || { update_md "S8 编辑后评测失败"; exit 1; }
+update_md "S8 编辑后评测完成"
 s5_baseline     || { update_md "S5 基线评测失败"; exit 1; }
 update_md "S5 基线评测完成"
 s6_compare      || { update_md "S6 对比归档失败"; exit 1; }
-update_md "S6 对比报告生成"
-# 2026-12-07 用户指示:本次夜间链只跑到 S6(S4/S5/S6);S7/S8 另行安排,
-# 恢复全链时删除下面三行即可。
-log "夜间链按指示止于 S6(S7/S8 不在本次夜间跑)"
+update_md "S6 对比报告生成(quant/edited/base 三份),全链结束"
+log "夜间链按指示完成 S4→S8→S5→S6(S7 复用既有产物)"
 touch "$OUT_ROOT/.night_finished"
 exit 0
 s7_overthinking || { update_md "S7 overthinking 挂载失败"; exit 1; }
 update_md "S7 overthinking 编辑完成(含验证)"
-s8_eval_edited  || { update_md "S8 编辑后评测失败"; exit 1; }
-update_md "S8 编辑后评测完成,全链结束"
-touch "$OUT_ROOT/.night_finished"
-log "===== 夜间链全部完成 ====="
