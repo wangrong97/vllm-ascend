@@ -319,8 +319,8 @@ serve_and_verify() {   # $1=model $2=tag
 }
 
 # ------------------------------ 评测(仓库 evalscope 套件) --------------------
-run_eval() {   # $1=target(vq2a8|baseline) $2=tag $3=datasets(默认 "gpqa aime25")
-    local target=$1 tag=$2 datasets=${3:-"gpqa aime25"}
+run_eval() {   # $1=target $2=tag $3=datasets(默认全部) $4=repeats(默认 $REPEATS)
+    local target=$1 tag=$2 datasets=${3:-"gpqa aime25"} reps=${4:-$REPEATS}
     local runner=(bash tools/tests/run_vq2a8_evalscope_accuracy.sh)
     [ "$target" = baseline ] && \
         runner=(python3 -u tools/tests/run_evalscope_accuracy.py baseline)
@@ -329,10 +329,10 @@ run_eval() {   # $1=target(vq2a8|baseline) $2=tag $3=datasets(默认 "gpqa aime2
         --datasets $datasets \
         --offline-data-dir "$EVAL_DATA" \
         --thinking \
-        --temperature 1 --top-p 1 --seed 0 --repeats "$REPEATS" \
+        --temperature 1 --top-p 1 --seed 0 --repeats "$reps" \
         --concurrency "$CONCURRENCY" \
         --max-tokens "$MAX_TOKENS" --timeout 7200 \
-        --label "night-$tag-r${REPEATS}-t1-o${MAX_TOKENS}-thinking" \
+        --label "night-$tag-${datasets// /+}-r${reps}-t1-o${MAX_TOKENS}-thinking" \
         --result-dir "$RUN_DIR/accuracy_$tag" )
 }
 
@@ -398,14 +398,15 @@ s4_eval_quant() {
         log "S4: 量化服务不在,重起"
         serve_and_verify "$DEPLOY_DIR" s4 || { log "S4 起服失败"; return 1; }
     fi
-    log "S4: 量化评测(gpqa+aime25,repeats=$REPEATS,thinking)"
-    # 评测阶段(2026-12-08 用户指示):aime 的 r1 已有结果(12-08 下午
-    # AIME 128k 对照实验,归档于 accuracy_quant/aime_r1_archive_20261208,
-    # 30/30 全对)—— S4 只补 gpqa ×3,不重跑 aime。
-    # gpqa 198×3 ≈ 1-2h,guard 8h 充裕。
+    log "S4: 量化评测(gpqa ×$REPEATS + aime 补 ×2,thinking)"
+    # 2026-12-08 用户指示:aime r1 已归档(accuracy_quant/aime_r1_archive_
+    # 20261208,30/30)→ 补跑 2 组凑 r3;gpqa 全新 ×3。分两段评测。
     GUARD_TIMEOUT_SEC=28800 \
     GUARD_LOGS="$RUN_DIR/accuracy_quant" \
         guard_run s4 run_eval vq2a8 quant gpqa || { stop_services; return 1; }
+    GUARD_TIMEOUT_SEC=14400 \
+    GUARD_LOGS="$RUN_DIR/accuracy_quant" \
+        guard_run s4a run_eval vq2a8 quant aime25 2 || { stop_services; return 1; }
     stop_services
     touch "$STATE/s4.done"
 }
