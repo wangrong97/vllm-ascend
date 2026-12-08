@@ -78,6 +78,18 @@ else:
 
 # The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
 DSA_METADATA_BUFFER_SIZE = 1024
+# 2026-12-08:GS32 fresh-prefill warmup(4096-token 假 batch)产出 2048 长
+# metadata,固定 1024 切片在 eager/graph 任何模式下都溢出。初始放大到 4096
+# (int32,16KB 显存),并在赋值处动态兜底扩容——扩容只发生在 eager 构建或
+# 图捕获之前(图回放不走该 Python 路径),静态地址稳定性不受影响。
+DSA_METADATA_BUFFER_INITIAL = 4096
+
+
+def _grow_metadata_buffer(buffer: torch.Tensor, needed: int, device) -> torch.Tensor:
+    """按需扩容 metadata buffer(仅捕获前路径调用;地址稳定性的图约束见上)。"""
+    if buffer.numel() < needed:
+        return torch.zeros(max(needed, buffer.numel() * 2), dtype=torch.int32, device=device)
+    return buffer
 CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 _DSV4_DSA_OVERLAP_STREAM = None
@@ -708,10 +720,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         max_num_reqs = scheduler_config.max_num_seqs * self._request_capacity_factor
         self.start_pos_prefill: torch.Tensor = torch.zeros(max_num_reqs, dtype=torch.int32, device=self.device)
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
-            DSA_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            DSA_METADATA_BUFFER_INITIAL, dtype=torch.int32, device=self.device
         )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            DSA_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            DSA_METADATA_BUFFER_INITIAL, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -1006,7 +1018,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache[layer_name] = sas_metadata
 
-        self.sas_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = sas_metadata
+        self.sas_metadata_buffer = _grow_metadata_buffer(
+            self.sas_metadata_buffer, sas_metadata.numel(), self.device
+        )
+        self.sas_metadata_buffer[: sas_metadata.numel()] = sas_metadata
         return self.sas_metadata_buffer
 
     def _build_qli_metadata(
@@ -1050,7 +1065,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = qli_metadata
+        self.qli_metadata_buffer = _grow_metadata_buffer(
+            self.qli_metadata_buffer, qli_metadata.numel(), self.device
+        )
+        self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         return self.qli_metadata_buffer
 
     def enable_device_metadata(self) -> None:
