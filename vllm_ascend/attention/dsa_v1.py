@@ -75,21 +75,16 @@ else:
     build_dspark_swa_indices_triton = None  # type: ignore
     triton_q_rms = None  # type: ignore
 
-
 # The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
-DSA_METADATA_BUFFER_SIZE = 1024
-# 2026-12-08:GS32 fresh-prefill warmup(4096-token 假 batch)产出 2048 长
-# metadata,固定 1024 切片在 eager/graph 任何模式下都溢出。初始放大到 4096
-# (int32,16KB 显存),并在赋值处动态兜底扩容——扩容只发生在 eager 构建或
-# 图捕获之前(图回放不走该 Python 路径),静态地址稳定性不受影响。
-DSA_METADATA_BUFFER_INITIAL = 4096
-
-
-def _grow_metadata_buffer(buffer: torch.Tensor, needed: int, device) -> torch.Tensor:
-    """按需扩容 metadata buffer(仅捕获前路径调用;地址稳定性的图约束见上)。"""
-    if buffer.numel() < needed:
-        return torch.zeros(max(needed, buffer.numel() * 2), dtype=torch.int32, device=device)
-    return buffer
+# The SAS and QLI metadata buffers follow different operator contracts:
+#   - SAS: CANN 9.3.0 cann_ops_transformer mixed_quant_sparse_flash_mla_metadata
+#     returns 2048 int32 elements (was 1024 on CANN 9.2.0).
+#   - QLI: the built-in _C_ascend npu_quant_lightning_indexer_v2_metadata and
+#     its consumer aclnnVllmAscendQuantLightningIndexerV2 both require exactly
+#     1024 elements (EZ0015 rejects 2048).
+# (对齐 eplb 分支实测跑通 graph 的修改,2026-12-08)
+DSA_METADATA_BUFFER_SIZE = 2048
+QLI_METADATA_BUFFER_SIZE = 1024
 CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 _DSV4_DSA_OVERLAP_STREAM = None
@@ -720,10 +715,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         max_num_reqs = scheduler_config.max_num_seqs * self._request_capacity_factor
         self.start_pos_prefill: torch.Tensor = torch.zeros(max_num_reqs, dtype=torch.int32, device=self.device)
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
-            DSA_METADATA_BUFFER_INITIAL, dtype=torch.int32, device=self.device
+            DSA_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
         )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            DSA_METADATA_BUFFER_INITIAL, dtype=torch.int32, device=self.device
+            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -1018,9 +1013,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache[layer_name] = sas_metadata
 
-        self.sas_metadata_buffer = _grow_metadata_buffer(
-            self.sas_metadata_buffer, sas_metadata.numel(), self.device
-        )
         self.sas_metadata_buffer[: sas_metadata.numel()] = sas_metadata
         return self.sas_metadata_buffer
 
@@ -1065,9 +1057,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer = _grow_metadata_buffer(
-            self.qli_metadata_buffer, qli_metadata.numel(), self.device
-        )
         self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         return self.qli_metadata_buffer
 
@@ -1531,8 +1520,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][:DSA_METADATA_BUFFER_SIZE].copy_(
-                    result[:DSA_METADATA_BUFFER_SIZE]
+                self.spec_sas_metadata[draft_index - 1][: result.numel()].copy_(
+                    result[: result.numel()]
                 )
                 return self.spec_sas_metadata[draft_index - 1]
             return result

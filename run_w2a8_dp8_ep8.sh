@@ -71,7 +71,7 @@ COMMON=(
   --safetensors-load-strategy 'prefetch'
   --max-num-batched-tokens "$MAX_TOKENS"
   --served-model-name dsv
-  --gpu-memory-utilization 0.9
+  --gpu-memory-utilization "${GPU_MEM_UTIL:-0.85}"   # graph 捕图 warmup 需余量(0.9 实测 OOM;12-08)
   --enable-expert-parallel
   $([ "$ASYNC" = 1 ] && echo --async-scheduling || echo --no-async-scheduling)
   --port "$PORT"
