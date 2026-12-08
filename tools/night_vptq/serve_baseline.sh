@@ -19,10 +19,10 @@ exec vllm serve "$MODEL" \
   --safetensors-load-strategy 'prefetch' \
   --max-num-batched-tokens 4096 \
   --served-model-name dsv \
-  --gpu-memory-utilization 0.9 \
+  --gpu-memory-utilization 0.85 \
   --enable-expert-parallel \
   --async-scheduling \
-  --max-num-seqs 64 \
+  --max-num-seqs 32 \
   --port "$PORT" \
   --block-size 128 \
   --no-enable-prefix-caching \
@@ -34,5 +34,5 @@ exec vllm serve "$MODEL" \
   --data-parallel-size 8 \
   --tensor-parallel-size 1 \
   --api-server-count 1 \
-  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 32], "max_cudagraph_capture_size": 32, "cudagraph_num_of_warmups": 1}' \
   --additional-config '{"enable_cpu_binding": "True"}'

@@ -46,7 +46,9 @@ BASELINE=/mnt/share/w00608002/weight/DeepSeek-V4-Flash-0731
 AIME25_ARROW=$EVAL_DATA/datasets/evalscope_aime25-1ba5a6210508ab46ed4a3ed90a0fc111
 PROBES=$RUN_DIR/probes.json
 PORT=${PORT:-9000}
-REPEATS=${REPEATS:-5}          # 每题重复次数(文档回归口径 r10 → 夜间 r5)
+REPEATS=${REPEATS:-1}          # 2026-12-08 r5→r1:graph+32 实测 26 tok/s,
+                               # r5×gpqa1980 需 16h+(guard 必熔断,历史从未
+                               # 跑完的根因);先拿全量一轮,r 稳定性后续补
 CONCURRENCY=${CONCURRENCY:-64}
 MAX_TOKENS=${MAX_TOKENS:-131072}
 EVAL_WORKERS=$CONCURRENCY
@@ -267,11 +269,11 @@ $WEIGHTS/quant/dsv4-final-ct32x32-rowfp8-block32-abs/logs/shard1.log" \
 # ------------------------------ 服务起停 + 对话验证 ---------------------------
 serve_up() {
     gate_npu
-    # 2026-12-07 实测:graph 模式(任一 capture 档)在 GS32 fresh-prefill
-    # warmup 必炸(dsa_v1 DSA_METADATA_BUFFER_SIZE=1024 硬编码,4096-token
-    # 假 batch 的 sas_metadata 长 2048)。eager+64 是 16:36-21:04 实证形态
-    # (S4 对话验证 ✓ + S3 4 对 128k 探针采样 ✓)。DSA buffer 动态化前用 eager。
-    MODEL=$1 PORT=$PORT MODE=eager MAX_SEQS=64 \
+    # 2026-12-08 定稿(用户指示):graph+32 —— dsa SAS/QLI buffer 分离修复 +
+    # GS32 warmup 跳过(eplb 对齐,e2abf75e6)后实测:起服 1.5-2.5min、
+    # 单请求/16 并发/4 项对话套件全过,AIME 30 题评测跑通(26 tok/s)。
+    # 64 档 dummy_run 仍炸 aclnn(native 上限 32~64 之间),勿升。
+    MODEL=$1 PORT=$PORT MODE=graph MAX_SEQS=32 \
         setsid nohup bash "$VQ_REPO/run_w2a8_dp8_ep8.sh" \
         > "$STATE/serve_$(date +%H%M).log" 2>&1 &
     local wv=0
@@ -394,9 +396,9 @@ s4_eval_quant() {
         serve_and_verify "$DEPLOY_DIR" s4 || { log "S4 起服失败"; return 1; }
     fi
     log "S4: 量化评测(gpqa+aime25,repeats=$REPEATS,thinking)"
-    # 评测阶段:超时 2h(thinking 模式下长生成可能 >20min 无 stdout)
-    # GUARD_LOGS 盯 evalscope 的预测输出目录(有新文件 = 有进展)
-    GUARD_TIMEOUT_SEC=7200 \
+    # 评测阶段:r1×(gpqa1980+aime30) 128k 实测约 4-7h(26 tok/s @32 并发)
+    # → 超时放宽到 8h(thinking 长生成可能 >20min 无 stdout,由 GUARD_LOGS 兜底)
+    GUARD_TIMEOUT_SEC=28800 \
     GUARD_LOGS="$RUN_DIR/accuracy_quant" \
         guard_run s4 run_eval vq2a8 quant || { stop_services; return 1; }
     stop_services
@@ -421,7 +423,7 @@ s5_baseline() {
         dialog_ok && break
         attempt=$((attempt+1)); [ $attempt -ge 3 ] && { log "S5 起服失败"; return 1; }
     done
-    GUARD_TIMEOUT_SEC=7200 \
+    GUARD_TIMEOUT_SEC=28800 \
     GUARD_LOGS="$RUN_DIR/accuracy_base" \
         guard_run s5 run_eval baseline base || { stop_services; return 1; }
     stop_services
