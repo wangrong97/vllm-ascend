@@ -238,14 +238,22 @@ def _weighted_kmeans(data, weights, k=16, iters=5):
 # =========================================================================
 # Hessian 加载
 # =========================================================================
+_HESS_DIAG_CACHE = {}   # {layer_file: {group_key: diag(n_in,)}}
+
+
 def load_hessian_diagonal(hessian_dir, layer, expert_key, n_in):
     """从 Hessian 目录加载指定专家 w2 的 Hessian 对角线。
 
-    hessian_dir: Hessian 采集目录(如 calibR9-raw)
+    hessian_dir: Hessian 采集目录(如 calibR9-block32-rot)
     layer: 层号(0-based)
     expert_key: 专家 ID(int)或 "shared"
     n_in: w2 的输入维(2048)
     返回: (n_in,) 对角线向量;找不到则返回均匀权重
+
+    2026-12-09 修:.pt 是 torch.save 的 dict(每键 {hessian, mean,
+    n_tokens}),原实现误用 safetensors safe_open 打开 .pt,必然
+    "header too large" 失败 → 均匀权重降级。现改 torch.load,并在
+    首次加载时抽取该层全部对角缓存(整层 .pt 数十 GB,只留对角)。
     """
     layer_file = os.path.join(hessian_dir, f"layer_{layer:04d}.pt")
     if not os.path.exists(layer_file):
@@ -256,18 +264,28 @@ def load_hessian_diagonal(hessian_dir, layer, expert_key, n_in):
                  if expert_key != "shared"
                  else "ffn.shared_experts.w2")
 
-    try:
-        with safe_open(layer_file, framework="pt") as f:
-            if group_key in f.keys():
-                entry = f.get_tensor(group_key)
-                # entry 是 dict-like:{hessian, mean, n_tokens, ...}
-                # 但 safetensors 不支持 dict,实际是存了 hessian 矩阵
-                H = entry  # (n_in, n_in)
-                return torch.diagonal(H).float()
-    except Exception as err:
-        logger.warning("Hessian 加载失败(%s),使用均匀权重", err)
+    if layer_file not in _HESS_DIAG_CACHE:
+        try:
+            d = torch.load(layer_file, map_location="cpu",
+                           weights_only=False)
+            diag_map = {}
+            for k, v in d.items():
+                H = v.get("hessian") if isinstance(v, dict) else None
+                if H is not None and H.dim() == 2 and H.shape[0] > 1:
+                    diag_map[k] = torch.diagonal(H).float().clone()
+            _HESS_DIAG_CACHE[layer_file] = diag_map
+            logger.info("Hessian 层缓存:%s(%d 键对角)", layer_file,
+                        len(diag_map))
+            del d
+        except Exception as err:
+            logger.warning("Hessian 加载失败(%s),使用均匀权重", err)
+            _HESS_DIAG_CACHE[layer_file] = {}
 
-    return torch.ones(n_in)
+    diag = _HESS_DIAG_CACHE[layer_file].get(group_key)
+    if diag is None:
+        logger.warning("Hessian 无键 %s,使用均匀权重", group_key)
+        return torch.ones(n_in)
+    return diag
 
 
 # =========================================================================
@@ -524,8 +542,17 @@ def phase_edit(args):
     stats = torch.load(f"{args.work}/probe_stats.pt",
                        weights_only=False, mmap=True)
     sel = score["selection"]
+    # --top N(12-09):直接从全量 targets 降序截取,覆盖文件内 selection
+    if getattr(args, "top", None):
+        sel = score["targets"][: args.top]
     if not sel:
         raise SystemExit("score.json 无选中目标")
+    # knee-json(12-09 用户指示):每目标"高于拐点"的神经元列,
+    # 由 plot_neuron_knee.py 产出;提供时覆盖 --cols 的固定 topk
+    knee_map = None
+    if getattr(args, "knee_json", None):
+        knee_list = json.load(open(args.knee_json, encoding="utf-8"))
+        knee_map = {(r["layer"], r["key"]): r["cols"] for r in knee_list}
     n_layers = len(stats["ffn_in"][0])
     ffn_in = torch.stack([torch.stack(
         [s[li] for li in range(n_layers)]) for s in stats["ffn_in"]])
@@ -534,9 +561,19 @@ def phase_edit(args):
         [s[li] for li in range(n_layers)]) for s in stats["ffn_out"]])
     delta_out = paired_diff(ffn_out)
 
+    # 输出自动命名(2026-12-09 用户指示):<ckpt 目录名>-edited-<时间>
+    if not args.output:
+        import datetime
+        ck = os.path.normpath(args.ckpt)
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        args.output = os.path.join(
+            os.path.dirname(ck),
+            f"{os.path.basename(ck)}-edited-{ts}")
+        logger.info("输出目录(自动命名):%s", args.output)
     if os.path.exists(args.output):
         raise SystemExit(f"{args.output} 已存在;请用全新目录")
     os.makedirs(args.output)
+    manifest_records = []
 
     edit_layers = {}
     for t in sel:
@@ -606,25 +643,40 @@ def phase_edit(args):
                                 base.split(".")[-2], n_out, n_in)
 
                 # ---------- 第 2 步:计算编辑 ----------
-                # stats["w2"][seq] = {layer: {expert: {tu,ts,...}}}(12-07 修:
-                # 原版多取一层 "w2" 触发 KeyError)
-                rows_ts = [(s.get(li, {}).get(key) or {}).get("ts")
-                           for s in stats["w2"]]
+                # A2(12-09):w2 统计读 "seg"(专家维度段内平均;
+                # 旧 "ts" 尾窗键已废弃,新 probe_stats.pt 不再产出)
+                rows_seg = [(s.get(li, {}).get(key) or {}).get("seg")
+                            for s in stats["w2"]]
                 # 与 quant_measure 一致的宽松配对(12-07):单边缺失
                 # 用同侧全局均值替代,不要求对级 AND(路由专家命中率
-                # 2.3%,严配对凑不齐 → da_ts 为 None 崩)。
-                da_ts = _paired_diff_loose(rows_ts)
-                if da_ts is None or da_ts.numel() != W_dense.shape[1]:
-                    da_ts = torch.zeros(W_dense.shape[1])
+                # 2.3%,严配对凑不齐 → da 为 None 崩)。
+                da = _paired_diff_loose(rows_seg)
+                if da is None or da.numel() != W_dense.shape[1]:
+                    da = torch.zeros(W_dense.shape[1])
                 proj_vec = u @ W_dense
-                s_j = da_ts * proj_vec
-                cols = torch.topk(s_j, min(args.cols,
-                                           s_j.numel())).indices
+                s_j = da * proj_vec
+                # 列来源优先级(12-09 用户指示):knee-json 的拐点列
+                # (每目标各自的高于拐点神经元) > 固定 --cols topk
+                knee_cols = (knee_map.get((li, key))
+                             if knee_map is not None else None)
+                if knee_cols is not None:
+                    cols = torch.tensor(knee_cols, dtype=torch.long)
+                else:
+                    cols = torch.topk(s_j, min(args.cols,
+                                               s_j.numel())).indices
                 c_vec = torch.zeros_like(proj_vec)
                 c_vec[cols] = proj_vec[cols]
                 W_edit = W_dense - args.alpha * torch.outer(u, c_vec)
                 logger.info("  edit L%d %s:q=%.4f,%d 列,α=%.0f(%s)",
                             li, key, t["q"], len(cols), args.alpha, fmt)
+                # 回溯档案:每个目标的编辑决策(12-09 用户指示)
+                manifest_records.append({
+                    "layer": li, "key": key, "q": t["q"], "fmt": fmt,
+                    "alpha": args.alpha, "n_cols": int(len(cols)),
+                    "cols": cols.sort().values.tolist(),
+                    "col_source": ("knee" if knee_cols is not None
+                                   else f"topk{args.cols}"),
+                })
 
                 # ---------- 第 3 步:按原格式写回 ----------
                 if is_vq2:
@@ -681,8 +733,20 @@ def phase_edit(args):
     json.dump({"metadata": {"total_size": 0}, "weight_map": idx_out},
               open(os.path.join(args.output,
                                 "model.safetensors.index.json"), "w"))
-    logger.info("完成 → %s(1103 平铺布局,格式保持不变)。",
-                args.output)
+    # 回溯档案(12-09 用户指示):随输出权重走,可查"动了哪些权重"
+    import datetime
+    json.dump({
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "ckpt": args.ckpt, "output": args.output,
+        "work": args.work, "knee_json": args.knee_json,
+        "alpha": args.alpha, "top": args.top,
+        "n_targets": len(manifest_records),
+        "edits": manifest_records,
+    }, open(os.path.join(args.output, "edit_manifest.json"), "w"),
+        ensure_ascii=False, indent=1)
+    logger.info("完成 → %s(1103 平铺布局,格式保持不变;"
+                "编辑档案 edit_manifest.json,%d 目标)。",
+                args.output, len(manifest_records))
 
 
 def main():
@@ -703,6 +767,9 @@ def main():
     p.add_argument("--ts", type=int, default=24)
     p.add_argument("--top", type=int, default=2)
     p.add_argument("--cols", type=int, default=64)
+    p.add_argument("--knee-json",
+                   help="plot_neuron_knee.py 产出的 neurons_knee.json;"
+                        "提供时每目标用各自拐点列,覆盖 --cols")
     p.add_argument("--alpha", type=float, default=6.0)
     a = p.parse_args()
     if a.phase in ("measure", "all"):
@@ -710,8 +777,9 @@ def main():
             p.error("measure 需要 --probes")
         phase_measure(a)
     if a.phase in ("edit", "all"):
-        if not (a.ckpt and a.output):
-            p.error("edit 需要 --ckpt 与 --output")
+        # --output 可缺省:phase_edit 内自动命名 <ckpt名>-edited-<时间>
+        if not a.ckpt:
+            p.error("edit 需要 --ckpt")
         if not a.hessian_dir:
             p.error("edit 需要 --hessian-dir(VQ2 重量化)")
         phase_edit(a)
