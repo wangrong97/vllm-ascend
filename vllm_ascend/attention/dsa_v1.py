@@ -82,7 +82,7 @@ else:
 #   - QLI: the built-in _C_ascend npu_quant_lightning_indexer_v2_metadata and
 #     its consumer aclnnVllmAscendQuantLightningIndexerV2 both require exactly
 #     1024 elements (EZ0015 rejects 2048).
-DSA_METADATA_BUFFER_SIZE = 2048
+DSA_METADATA_BUFFER_SIZE = 1024
 QLI_METADATA_BUFFER_SIZE = 1024
 CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
