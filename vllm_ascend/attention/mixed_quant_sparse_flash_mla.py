@@ -28,10 +28,15 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import COMPRESS_RATIO
 
 @lru_cache
 def _get_mixed_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
+    # 2026-12-09 fix: the fp8 adapter (mq_meta_adapter) passes the wrapper-API
+    # keyword set (seqused_ori_kv/cmp_residual_kv/rope_head_dim/cmp_ratio/...),
+    # which only the PYTHON wrapper of cann_ops_transformer accepts. Going
+    # through torch.ops hits the raw pybind schema (15 positional params) and
+    # every D-side worker died at graph-capture with "incompatible function
+    # arguments" (aisbench_eplb runs 12-09). Import the wrapper directly.
     try:
-        import_module("cann_ops_transformer")
-        namespace = torch.ops.cann_ops_transformer
-        return namespace.mixed_quant_sparse_flash_mla, namespace.mixed_quant_sparse_flash_mla_metadata
+        import cann_ops_transformer as _cot
+        return _cot.mixed_quant_sparse_flash_mla, _cot.mixed_quant_sparse_flash_mla_metadata
     except (ImportError, AttributeError) as exc:
         raise RuntimeError(
             "DeepSeek V4 TurboQuant requires MixedQuantSparseFlashMla from a matching ops-transformer package."
