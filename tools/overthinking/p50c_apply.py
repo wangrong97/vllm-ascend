@@ -561,14 +561,15 @@ def phase_edit(args):
         [s[li] for li in range(n_layers)]) for s in stats["ffn_out"]])
     delta_out = paired_diff(ffn_out)
 
-    # 输出自动命名(2026-12-09 用户指示):<ckpt 目录名>-edited-<时间>
+    # 输出自动命名(2026-12-09 用户指示):
+    # <ckpt 目录名>-edited-a<α>-<时间>(α 入名,多版本并存可区分)
     if not args.output:
         import datetime
         ck = os.path.normpath(args.ckpt)
         ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         args.output = os.path.join(
             os.path.dirname(ck),
-            f"{os.path.basename(ck)}-edited-{ts}")
+            f"{os.path.basename(ck)}-edited-a{args.alpha:g}-{ts}")
         logger.info("输出目录(自动命名):%s", args.output)
     if os.path.exists(args.output):
         raise SystemExit(f"{args.output} 已存在;请用全新目录")
@@ -744,9 +745,12 @@ def phase_edit(args):
         "edits": manifest_records,
     }, open(os.path.join(args.output, "edit_manifest.json"), "w"),
         ensure_ascii=False, indent=1)
+    # 显式 α 标注(2026-12-09 用户指示):目录内可直读的编辑强度标记
+    with open(os.path.join(args.output, "EDIT_ALPHA.txt"), "w") as fa:
+        fa.write(f"alpha = {args.alpha}\n")
     logger.info("完成 → %s(1103 平铺布局,格式保持不变;"
-                "编辑档案 edit_manifest.json,%d 目标)。",
-                args.output, len(manifest_records))
+                "编辑档案 edit_manifest.json,%d 目标,EDIT_ALPHA.txt α=%g)。",
+                args.output, len(manifest_records), args.alpha)
 
 
 def main():
