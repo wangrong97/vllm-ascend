@@ -305,6 +305,12 @@ def main():
         logger.info("score-only: 读已有 probe_stats.pt 重打分")
     else:
         from vptq.tools.deepseek_v4.loader import streamed_forward
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        try:
+            tok = AutoTokenizer.from_pretrained(a.config_dir)
+        except Exception:
+            tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(
+                a.config_dir, "tokenizer.json"))
         pairs = json.load(open(a.probes, encoding="utf-8"))["pairs"]
         seqs, n_prefixes = [], []
         for p in pairs:
@@ -313,13 +319,6 @@ def main():
             # A2 段内平均:两序列共享同一 prefix,段起点 = prefix 的 token 长度
             np_len = len(tok(p["prefix"], return_tensors=None).input_ids)
             n_prefixes += [np_len, np_len]
-
-        from transformers import AutoTokenizer, PreTrainedTokenizerFast
-        try:
-            tok = AutoTokenizer.from_pretrained(a.config_dir)
-        except Exception:
-            tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(
-                a.config_dir, "tokenizer.json"))
 
         model = build_empty_model(a.config_dir, a.max_seq_len,
                                   a.layer_limit)

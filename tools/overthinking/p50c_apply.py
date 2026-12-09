@@ -412,10 +412,20 @@ class ProbeCollector:
                 if pos.numel() == 0 or x.shape[0] != pos.numel():
                     return
             rec = self.w2.setdefault(li, {}).setdefault(key, {})
-            # A2 专家维度:有效段(pos ≥ n_prefix)命中 token 全段平均
+            # A2 专家维度:有效段(pos ≥ n_prefix)命中 token 全段平均。
+            # 分块累加(2026-12-09):长序列(shared 全程命中)一次性
+            # x[m].float() 产生 GB 级临时,叠加碎片把临界的前向峰值
+            # 推爆(NPU OOM 18.74GiB @ model.py indexer);分块后单次
+            # 临时仅 ~32MB,均值结果与一次性 mean 逐位一致。
             m = pos >= self.n_prefix
-            if m.any():
-                rec["seg"] = x[m].float().mean(0).cpu()
+            xs = x[m]
+            n = xs.shape[0]
+            if n:
+                acc = torch.zeros(xs.shape[1], dtype=torch.float32,
+                                  device=xs.device)
+                for i in range(0, n, 4096):
+                    acc += xs[i:i + 4096].float().sum(0)
+                rec["seg"] = (acc / n).cpu()
         return hook
 
 
