@@ -306,10 +306,13 @@ def main():
     else:
         from vptq.tools.deepseek_v4.loader import streamed_forward
         pairs = json.load(open(a.probes, encoding="utf-8"))["pairs"]
-        seqs = []
+        seqs, n_prefixes = [], []
         for p in pairs:
             seqs.append(p["prefix"] + p["valid"])
             seqs.append(p["prefix"] + p["repeat"])
+            # A2 段内平均:两序列共享同一 prefix,段起点 = prefix 的 token 长度
+            np_len = len(tok(p["prefix"], return_tensors=None).input_ids)
+            n_prefixes += [np_len, np_len]
 
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
         try:
@@ -341,7 +344,8 @@ def main():
             n_i = len(ids)
             if n_i < max(a.tu, a.ts):
                 raise SystemExit(f"探针 {i} 长度 {n_i} < 窗口")
-            col = ProbeCollector(model, a.tu, a.ts, n_i)
+            col = ProbeCollector(model, a.tu, a.ts, n_i,
+                                 n_prefix=n_prefixes[i])
             streamed_forward(
                 model, torch.tensor([ids], dtype=torch.long), dev,
                 residency="stream", batch_size=1,
@@ -387,12 +391,11 @@ def main():
                 continue   # 用户指示(12-07):只在路由专家中选择;
                            # shared 每 token 都命中,Δa 统计偏稳,
                            # q 系统性偏高,是打分偏差而非真实重复主因
-            rows_tu = [(d.get(key) or {}).get("tu") for d in layer_w2]
-            # 用户指示(12-07):seq0(valid)与 seq1(repeat)采集的专家
-            # 不一致时也尝试配对——单边缺失用同侧全局均值替代,
-            # 不再要求"对级 AND"(路由专家命中率仅 2.3%,严配对
-            # 会 0 目标;25k token 长序列下也实测凑不齐)。
-            da = paired_diff_loose(rows_tu)
+            rows_seg = [(d.get(key) or {}).get("seg") for d in layer_w2]
+            # A2 专家维度:每专家"段内全程平均"一个向量,宽松配对差分
+            # (单边缺失用同侧全局均值;2026-12-09 起 w2 统计不再有
+            # tu/ts 双档,旧 probe_stats.pt 的 "tu" 键不再读取)
+            da = paired_diff_loose(rows_seg)
             if da is None:
                 continue
             W2 = w2s[key]
@@ -408,9 +411,10 @@ def main():
         del w2s
     scored.sort(key=lambda t: t["q"], reverse=True)
     sel = scored[: a.top]
-    json.dump({"tu": a.tu, "ts": a.ts,
+    # targets 存全量(2026-12-09):按分数降序曲线选层-专家需完整分布
+    json.dump({"tu": a.tu, "ts": a.ts, "granularity": "expert_seg_mean",
                "n_seq": len(stats["n_i"]),
-               "selection": sel, "targets": scored[:64]},
+               "selection": sel, "targets": scored},
               open(os.path.join(a.work, "score.json"), "w"),
               ensure_ascii=False, indent=1)
     logger.info("量化域打分:%d 个目标,保留 %d", len(scored), len(sel))

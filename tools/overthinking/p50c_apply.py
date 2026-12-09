@@ -342,10 +342,16 @@ def load_dense_weight(src_dir, name):
 # measure(与之前相同)
 # =========================================================================
 class ProbeCollector:
-    """单序列前向:残差边界 + 每专家 w2 输入的尾窗均值。"""
+    """单序列前向:残差边界(尾窗,u 方向用)+ 每专家 w2 输入的段内均值。
 
-    def __init__(self, model, tu, ts, n_i):
+    w2 统计粒度(2026-12-09 用户指示,A2 方案):专家维度——不按 token
+    位置尾窗,该专家在「有效段」(pos ≥ n_prefix)命中的全部 token 取平均,
+    每序列每专家存一个向量 rec["seg"]。
+    """
+
+    def __init__(self, model, tu, ts, n_i, n_prefix=0):
         self.tu, self.ts, self.n_i = tu, ts, n_i
+        self.n_prefix = n_prefix
         self.handles = []
         self.gate_idx = {}
         self.ffn_in, self.ffn_out, self.w2 = {}, {}, {}
@@ -406,10 +412,10 @@ class ProbeCollector:
                 if pos.numel() == 0 or x.shape[0] != pos.numel():
                     return
             rec = self.w2.setdefault(li, {}).setdefault(key, {})
-            for nm, win in (("tu", self.tu), ("ts", self.ts)):
-                m = pos >= (self.n_i - min(win, self.n_i))
-                if m.any():
-                    rec[nm] = x[m].float().mean(0).cpu()
+            # A2 专家维度:有效段(pos ≥ n_prefix)命中 token 全段平均
+            m = pos >= self.n_prefix
+            if m.any():
+                rec["seg"] = x[m].float().mean(0).cpu()
         return hook
 
 
