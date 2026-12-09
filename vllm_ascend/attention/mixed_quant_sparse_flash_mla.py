@@ -35,8 +35,15 @@ def _get_mixed_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     # every D-side worker died at graph-capture with "incompatible function
     # arguments" (aisbench_eplb runs 12-09). Import the wrapper directly.
     try:
-        import cann_ops_transformer as _cot
-        return _cot.mixed_quant_sparse_flash_mla, _cot.mixed_quant_sparse_flash_mla_metadata
+        # NB: ``cann_ops_transformer.<name>`` (package __getattr__) resolves to
+        # the torch.ops OpOverloadPacket (15 positional params) — NOT the
+        # keyword-arg python def the adapter speaks. Import the submodule
+        # function directly.
+        from cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla.mixed_quant_sparse_flash_mla import (
+            mixed_quant_sparse_flash_mla as _attn_fn,
+            mixed_quant_sparse_flash_mla_metadata as _meta_fn,
+        )
+        return _attn_fn, _meta_fn
     except (ImportError, AttributeError) as exc:
         raise RuntimeError(
             "DeepSeek V4 TurboQuant requires MixedQuantSparseFlashMla from a matching ops-transformer package."
