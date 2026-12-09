@@ -135,6 +135,12 @@ def mq_meta_adapter(kw):
     # needed here. Graph-capture warmup may omit the key; fall back to the
     # old device-free 0, keeping the previous .item() path's behavior.
     max_cmp = max(int(kw.get("max_seqlen_kv", 0)) // ratio, 1) if kw["has_cmp_kv"] else 0
+    # 2026-12-09: max_seqlen_q may arrive as a 0-dim tensor from the graph
+    # capture path (prepare_attn avoids NPU->CPU sync); the wrapper's
+    # SupportsInt annotation rejects it as-is while max_seqlen_kv was already
+    # coerced. Coerce both.
+    if "max_seqlen_q" in kw:
+        kw["max_seqlen_q"] = int(kw["max_seqlen_q"])
     kw.update(
         num_heads_kv=int(kw.get("num_heads_kv", 1)),
         seqused_ori_kv=kw["seqused_kv"],
