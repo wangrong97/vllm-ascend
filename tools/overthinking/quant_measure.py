@@ -355,7 +355,8 @@ def main():
             for h in col.handles:
                 h.remove()
             done.append({"n_i": n_i, "ffn_in": dict(col.ffn_in),
-                         "ffn_out": dict(col.ffn_out), "w2": col.w2})
+                         "ffn_out": dict(col.ffn_out), "w2": col.w2,
+                         "final_out": col.final_out})
             torch.save(done, partial_path)
             del col
             logger.info("量化域探针 %d/%d 完成(n_i=%d)",
@@ -363,7 +364,8 @@ def main():
         stats = {"n_i": [d["n_i"] for d in done],
                  "ffn_in": [d["ffn_in"] for d in done],
                  "ffn_out": [d["ffn_out"] for d in done],
-                 "w2": [d["w2"] for d in done]}
+                 "w2": [d["w2"] for d in done],
+                 "final_out": [d["final_out"] for d in done]}
         torch.save(stats, os.path.join(a.work, "probe_stats.pt"))
 
     # ---- 打分(u @ W2,W2 = DEPLOY 反量化;量化域投影) ----
@@ -374,12 +376,21 @@ def main():
     ffn_out = torch.stack([torch.stack(
         [s[li] for li in range(n_layers)]) for s in stats["ffn_out"]])
     delta_out = paired_diff(ffn_out)
+    # 末层 u 口径统一(2026-12-09 用户指示):L42 用 final norm 输出
+    # (lm_head 输入,含残差流)替代 ffn_out(无残差纯增量)。
+    # 旧 probe_stats.pt 无 final_out 键 → 报错提示重采,不静默回退。
+    try:
+        delta_final = paired_diff(torch.stack(stats["final_out"]))
+    except (KeyError, TypeError, RuntimeError):
+        raise SystemExit("probe_stats.pt 为旧口径(无 final_out);"
+                         "请用新代码重新采集(--score-only 不可用)")
 
     scored = []
     for li in range(n_layers):
         if a.layer_limit is not None and li >= a.layer_limit:
             break
-        vec = delta_out[li] if li + 1 >= n_layers else delta_in[li + 1]
+        vec = (delta_final if li + 1 >= n_layers
+               else delta_in[li + 1])
         u = vec / vec.norm()
         layer_w2 = [s.get(li, {}) for s in stats["w2"]]
         keys = sorted({k for d in layer_w2 for k in d},
