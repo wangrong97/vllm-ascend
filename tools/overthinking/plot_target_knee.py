@@ -59,10 +59,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
     ap.add_argument("--method", choices=["distance", "curvature"],
-                    default="curvature",
-                    help="拐点法:curvature=二阶差分(目标层推荐,"
-                         "2026-12-09);distance=最大垂距(neuron 版同款,"
-                         "目标层长尾过缓会落深)")
+                    default="distance",
+                    help="拐点法:distance=最大垂距(与 plot_neuron_knee 一致,"
+                         "2026-12-10 用户指示统一);curvature=二阶差分(目标层"
+                         "长尾过缓时 distance 会落深,如需保守可切回)")
     ap.add_argument("--smooth", type=int, default=1,
                     help="curvature 的移动平均窗口(1=不平滑)")
     ap.add_argument("--override-top", type=int, default=None,
