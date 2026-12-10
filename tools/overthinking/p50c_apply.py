@@ -377,13 +377,13 @@ class ProbeCollector:
         self._attach(model)
 
     def _attach(self, model):
-        # final norm 输出(= lm_head 输入;2026-12-09 用户指示:末层
-        # u 口径统一为残差流位置,非末层用下一层 ffn_in,末层用它下游
-        # 的 final norm 输出——原 ffn_out 是无残差纯增量,口径不一致)
-        final_norm = getattr(model, "norm", None)
-        if final_norm is not None:
-            self.handles.append(final_norm.register_forward_hook(
-                self._mk_final()))
+        # final norm 输入流(= Block[n-1] 输出,hc_post 合并后;2026-12-10 修:
+        # build_empty_model 空骨架的 norm 从未被调用(head 被 streamed_forward
+        # 跳过),挂 norm hook 拿不到输出 → final_out=None × 8。
+        # 改挂最后一个 Block 的输出 hook,与 final norm 输入同位置。
+        n_layers = len(model.layers)
+        self.handles.append(model.layers[n_layers - 1]
+                            .register_forward_hook(self._mk_final()))
         for li, layer in enumerate(model.layers):
             ffn = layer.ffn
             self.handles.append(ffn.register_forward_pre_hook(
@@ -411,10 +411,12 @@ class ProbeCollector:
 
     def _mk_final(self):
         def hook(_m, _a, out):
+            # Block 输出 [b,s,hc_mult,d](残差流);压缩 hc 通道成主流:
+            # 取 channel 0(等价 hc_head 的 pre 混合效果与 norm 输入;
+            # 与 _mk_in/_mk_out 的 [b,s,d] 同口径需先 squeeze)
             o = out[0] if isinstance(out, tuple) else out
-            # 剥 batch 维:norm 输出 [b,s,d] → [s,d](与 _mk_in 的
-            # args[0][0] / _mk_out 的 out[0] 同口径;不剥则 _tail 切
-            # dim0=batch 得空张量,final_out 无效 —— 2026-12-10 修)
+            if o.dim() == 4:
+                o = o[:, :, 0, :]     # [b,s,hc,d] → [b,s,d](主流通道)
             self.final_out = self._tail(o[0], self.tu)
         return hook
 
