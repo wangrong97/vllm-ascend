@@ -373,9 +373,17 @@ class ProbeCollector:
         self.handles = []
         self.gate_idx = {}
         self.ffn_in, self.ffn_out, self.w2 = {}, {}, {}
+        self.final_out = None
         self._attach(model)
 
     def _attach(self, model):
+        # final norm 输出(= lm_head 输入;2026-12-09 用户指示:末层
+        # u 口径统一为残差流位置,非末层用下一层 ffn_in,末层用它下游
+        # 的 final norm 输出——原 ffn_out 是无残差纯增量,口径不一致)
+        final_norm = getattr(model, "norm", None)
+        if final_norm is not None:
+            self.handles.append(final_norm.register_forward_hook(
+                self._mk_final()))
         for li, layer in enumerate(model.layers):
             ffn = layer.ffn
             self.handles.append(ffn.register_forward_pre_hook(
@@ -399,6 +407,15 @@ class ProbeCollector:
     def _mk_in(self, li):
         def hook(_m, args):
             self.ffn_in[li] = self._tail(args[0][0], self.tu)
+        return hook
+
+    def _mk_final(self):
+        def hook(_m, _a, out):
+            o = out[0] if isinstance(out, tuple) else out
+            # 剥 batch 维:norm 输出 [b,s,d] → [s,d](与 _mk_in 的
+            # args[0][0] / _mk_out 的 out[0] 同口径;不剥则 _tail 切
+            # dim0=batch 得空张量,final_out 无效 —— 2026-12-10 修)
+            self.final_out = self._tail(o[0], self.tu)
         return hook
 
     def _mk_out(self, li):
@@ -560,6 +577,9 @@ def phase_edit(args):
     ffn_out = torch.stack([torch.stack(
         [s[li] for li in range(n_layers)]) for s in stats["ffn_out"]])
     delta_out = paired_diff(ffn_out)
+    # 末层 u 口径统一(2026-12-09):L42 用 final norm 输出差分
+    # (与 quant_measure 打分同源;旧 probe_stats.pt 需重采)
+    delta_final = paired_diff(torch.stack(stats["final_out"]))
 
     # 输出自动命名(2026-12-09 用户指示):
     # <ckpt 目录名>-edited-a<α>-<时间>(α 入名,多版本并存可区分)
@@ -605,7 +625,7 @@ def phase_edit(args):
         if li in edit_layers:
             for t in edit_layers[li]:
                 key = t["key"]
-                vec = (delta_out[li] if li + 1 >= n_layers
+                vec = (delta_final if li + 1 >= n_layers
                        else delta_in[li + 1])
                 u = (vec / vec.norm()).float()
                 base = (f"layers.{li}.ffn.experts.{key}.w2"
