@@ -107,6 +107,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--label", default="", help="Run label, e.g. mrv2-ep2-none or bf16-baseline")
     parser.add_argument(
+        "--use-cache",
+        type=Path,
+        help="Resume from a previous run directory (with run.json): reuses cached predictions "
+        "matched by sample_id and only evaluates the remaining samples",
+    )
+    parser.add_argument(
         "--server-revision", default="", help="Optional server commit/build identifier supplied by operator"
     )
     parser.add_argument("--model-path", help="Expected checkpoint root reported by /v1/models")
@@ -155,6 +161,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.work_dir = (
         (args.work_dir or REPO_ROOT / "benchmark-results" / "evalscope" / args.target).expanduser().resolve()
     )
+    if args.use_cache is not None:
+        args.use_cache = args.use_cache.expanduser().resolve()
+        if not (args.use_cache / "run.json").is_file():
+            parser.error(f"--use-cache must point to a previous run directory with run.json: {args.use_cache}")
     return args
 
 
@@ -234,6 +244,10 @@ def generation_config(args: argparse.Namespace) -> dict:
         "stream": False,
         "extra_body": {"ignore_eos": False},
     }
+    # seed < 0(如 -1):不下发 seed,由服务端每请求随机(2026-12-14 用户指示,
+    # 用于"取消固定 seed"的噪声对照组)
+    if args.seed is not None and args.seed < 0:
+        config.pop("seed")
     if args.top_p is not None:
         config["top_p"] = args.top_p
     if args.reasoning_effort is not None:
@@ -277,6 +291,9 @@ def build_command(args: argparse.Namespace, run_dir: Path) -> list[str]:
         str(run_dir),
         "--no-timestamp",
     ]
+    if args.use_cache is not None:
+        # evalscope resumes in place: work_dir is replaced by the cache dir.
+        command.extend(["--use-cache", str(run_dir)])
     if args.limit is not None:
         command.extend(["--limit", str(args.limit)])
     if args.dataset_dir is not None:
@@ -448,7 +465,8 @@ def write_scores(run_dir: Path, manifest: dict, audit: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.dry_run:
-        print(shlex.join(build_command(args, args.work_dir / "DRY_RUN")))
+        dry_dir = args.use_cache if args.use_cache is not None else args.work_dir / "DRY_RUN"
+        print(shlex.join(build_command(args, dry_dir)))
         return 0
     run_dir = None
     manifest = {}
@@ -478,8 +496,11 @@ def main(argv: list[str] | None = None) -> int:
                 "dataset_args": tau_dataset_args(args)["tau_bench"],
             }
         args.work_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=args.work_dir))
+        if args.use_cache is not None:
+            run_dir = args.use_cache
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            run_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=args.work_dir))
         identity = service_identity(args, service_model, run_dir)
         command = build_command(args, run_dir)
         expected_counts = {dataset: expected_records(dataset, args.limit, args.repeats) for dataset in args.datasets}
