@@ -6,13 +6,14 @@
 teacher-forced 前向,估出残差流的重复方向 u;对打分选中的 (层,专家) w2
 做超量秩一消去 W ← W − α·u·cᵀ(α=6,投影 × −5)。
 
-写回方式(2026-12-02 用户指示:保持原格式):
-  * 如果选中专家的 w2 当前是 VQ2(W2):
-      W2 → 反量化到 W16(BF16) → 编辑(W−α·u·cᵀ) → 基于 Hessian 重新 VQ2 量化 → W2
-      (需要该专家的 Hessian 对角线,从 Hessian 目录加载)
-  * 如果选中专家的 w2 当前是 MXFP4(W4,热点回退):
-      W4 → 反量化到 W16(BF16) → 编辑(W−α·u·cᵀ) → MXFP4 重新编码 → W4
-      (不需要 Hessian)
+写回方式(2026-12-15 用户指示:统一 MXFP4,取消 VQ2 重量化):
+  * 任意格式(VQ2 / MXFP4 / BF16 原精度)的 w2:
+      反量化到 W16(BF16) → 编辑(W−α·u·cᵀ) → MXFP4 重新编码 → W4
+  * 原 VQ2 目标删除 codebooks/packed_indices/out_dim_scale 三件套,
+      改写 weight/scale(MXFP4 两件套);不再需要 Hessian。
+  * 运行时按张量名识别格式(experts.json 自述 summary),
+      与现网"热点回退 MXFP4"混合格式同构。
+  (历史:12-02 ~ 12-14 为 VQ2→VQ2(Hessian 重量化)/ MXFP4→MXFP4 原格式写回)
 
 坐标系(absorbed 路线):残差流整体换基(hidden@R),attention/router/
 embed/head/hc 全折叠。--src 用吸收版 ckpt。
@@ -621,8 +622,12 @@ def phase_edit(args):
                 continue
             is_mx = field in ("weight", "scale")
             counts[f"{proj}_{'mxfp4' if is_mx else 'vq'}"] += 1
-            if is_mx and len(parts) > 4 and parts[2] == "experts":
-                ej[f"{proj}_mxfp4"].append(int(parts[3]))
+            # 键形 layers.{li}.ffn.experts.{eid}.{proj}.{field}
+            # → parts: [layers, li, ffn, experts, eid, proj]
+            # 2026-12-15 修:原 parts[2]/parts[3] 错位(ffn/experts),
+            # 导致 ej 清单自始为空(experts.json 由 sidecar 原样复制掩盖)
+            if is_mx and len(parts) > 5 and parts[3] == "experts":
+                ej[f"{proj}_mxfp4"].append(int(parts[4]))
 
         if li in edit_layers:
             for t in edit_layers[li]:
@@ -692,41 +697,40 @@ def phase_edit(args):
                 W_edit = W_dense - args.alpha * torch.outer(u, c_vec)
                 logger.info("  edit L%d %s:q=%.4f,%d 列,α=%.0f(%s)",
                             li, key, t["q"], len(cols), args.alpha, fmt)
-                # 回溯档案:每个目标的编辑决策(12-09 用户指示)
+                # 回溯档案:每个目标的编辑决策(12-09 用户指示;
+                # 12-15 起 fmt_out 恒为 MXFP4)
                 manifest_records.append({
                     "layer": li, "key": key, "q": t["q"], "fmt": fmt,
+                    "fmt_out": "MXFP4",
                     "alpha": args.alpha, "n_cols": int(len(cols)),
                     "cols": cols.sort().values.tolist(),
                     "col_source": ("knee" if knee_cols is not None
                                    else f"topk{args.cols}"),
                 })
 
-                # ---------- 第 3 步:按原格式写回 ----------
+                # ---------- 第 3 步:统一 MXFP4 写回 ----------
+                # 2026-12-15 用户指示:编辑后一律 MXFP4 重新编码,
+                # 取消 VQ2 重量化路径(原 VQ2 目标删除 VQ2 三件套、
+                # 改写 MXFP4 两件套;BF16 原精度目标同样转 MXFP4)。
+                # 运行时按张量名识别格式(experts.json 自述 summary),
+                # 混合格式与现网"热点回退 MXFP4"同构,兼容。
+                new_codes, new_sbytes = mxfp4_encode(W_edit)
                 if is_vq2:
-                    # VQ2 路径:加载 Hessian → 重新 VQ2 量化
-                    hess_diag = load_hessian_diagonal(
-                        args.hessian_dir, li, key, n_in)
-                    new_cb, new_pk, new_ods = requantize_vq2(
-                        W_edit, hess_diag, n_out, n_in)
-                    tensors[f"{base}.codebooks"] = new_cb
-                    tensors[f"{base}.packed_indices"] = new_pk
-                    tensors[f"{base}.out_dim_scale"] = new_ods
-                    logger.info("  %s: W16 → VQ2(Hessian 重新量化)",
-                                base.split(".")[-2])
+                    for suffix in ("codebooks", "packed_indices",
+                                   "out_dim_scale"):
+                        tensors.pop(f"{base}.{suffix}", None)
+                    fmt_out = "VQ2→MXFP4"
                 elif is_bf16:
-                    # BF16 原精度:直接覆盖 weight(无需重量化;
-                    # repack 阶段会对 shared 做统一 FP8 转换)
-                    tensors[f"{base}.weight"] = W_edit.to(
-                        tensors[f"{base}.weight"].dtype)
-                    logger.info("  %s: W16 → BF16(直接覆盖)",
-                                base.split(".")[-2])
+                    fmt_out = "BF16→MXFP4"
                 else:
-                    # MXFP4 路径:直接重新编码(无 Hessian)
-                    new_codes, new_sbytes = mxfp4_encode(W_edit)
-                    tensors[f"{base}.weight"] = new_codes
-                    tensors[f"{base}.scale"] = new_sbytes
-                    logger.info("  %s: W16 → MXFP4(直接编码)",
-                                base.split(".")[-2])
+                    fmt_out = "MXFP4"
+                tensors[f"{base}.weight"] = new_codes
+                tensors[f"{base}.scale"] = new_sbytes
+                logger.info("  %s: W16 → MXFP4(%s)",
+                            base.split(".")[-2], fmt_out)
+                # experts 清单同步(原 VQ2/BF16 目标转为 mxfp4 成员)
+                if key != "shared" and key not in ej["w2_mxfp4"]:
+                    ej["w2_mxfp4"].append(key)
 
                 del W_dense, W_edit
 
@@ -741,17 +745,38 @@ def phase_edit(args):
         del tensors
 
     # sidecars(1103 布局:全局张量在 non_routed.safetensors,
-    # 不写 quant.json;编辑不涉及全局张量,整文件复制)
+    # 不写 quant.json;编辑不涉及全局张量,整文件复制。
+    # experts.json 除外——VQ2/BF16→MXFP4 转换后清单过期,须重写:
+    # 2026-12-15 之前 experts_json 只收集不写盘(清单与权重脱节)。
     for f_ in ("non_routed.safetensors", "config.json",
                "generation_config.json", "tokenizer.json",
-               "tokenizer_config.json", "experts.json"):
+               "tokenizer_config.json"):
         p = os.path.join(args.ckpt, f_)
         if os.path.exists(p):
             shutil.copy(p, os.path.join(args.output, f_))
+    # experts.json 重写:以原文件为底,逐层替换为编辑后实际清单
+    # (w13_mxfp4/w2_mxfp4 去重排序;未编辑层照抄原层)
+    ej_src = os.path.join(args.ckpt, "experts.json")
+    if os.path.exists(ej_src):
+        experts_doc = json.load(open(ej_src, encoding="utf-8"))
+        layers_doc = experts_doc.setdefault("layers", {})
+        for li_str, ej in experts_json.items():
+            layers_doc[li_str] = {
+                "w13_mxfp4": sorted(set(ej["w13_mxfp4"])),
+                "w2_mxfp4": sorted(set(ej["w2_mxfp4"])),
+            }
+        json.dump(experts_doc,
+                  open(os.path.join(args.output, "experts.json"), "w"),
+                  ensure_ascii=False)
     idx_old = json.load(open(os.path.join(
         args.ckpt, "model.safetensors.index.json")))["weight_map"]
+    # 2026-12-16 修:旧条目仅当所属 shard 未被重写时才补回。
+    # layer_*.safetensors 全部由实际 tensors 重写,VQ2→MXFP4 编辑后
+    # 旧 VQ2 键(codebooks/packed_indices/out_dim_scale)已不存在,
+    # 原逻辑无差别补回导致 index/header inventory mismatch。
+    layer_file_set = set(layer_files)
     for k, v in idx_old.items():
-        if k not in idx_out:
+        if k not in idx_out and v not in layer_file_set:
             idx_out[k] = v
     json.dump({"metadata": {"total_size": 0}, "weight_map": idx_out},
               open(os.path.join(args.output,
@@ -770,7 +795,7 @@ def phase_edit(args):
     # 显式 α 标注(2026-12-09 用户指示):目录内可直读的编辑强度标记
     with open(os.path.join(args.output, "EDIT_ALPHA.txt"), "w") as fa:
         fa.write(f"alpha = {args.alpha}\n")
-    logger.info("完成 → %s(1103 平铺布局,格式保持不变;"
+    logger.info("完成 → %s(1103 平铺布局,编辑目标统一 MXFP4 写回;"
                 "编辑档案 edit_manifest.json,%d 目标,EDIT_ALPHA.txt α=%g)。",
                 args.output, len(manifest_records), args.alpha)
 
@@ -806,8 +831,8 @@ def main():
         # --output 可缺省:phase_edit 内自动命名 <ckpt名>-edited-<时间>
         if not a.ckpt:
             p.error("edit 需要 --ckpt")
-        if not a.hessian_dir:
-            p.error("edit 需要 --hessian-dir(VQ2 重量化)")
+        # 2026-12-15:统一 MXFP4 写回后 Hessian 不再需要(VQ2 重量化已取消),
+        # --hessian-dir 保留参数兼容但不再校验、不再使用
         phase_edit(a)
 
 
