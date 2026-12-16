@@ -91,7 +91,12 @@ def mxfp4_encode(w: torch.Tensor, ceil_x: float = 7.25):
     code = torch.where(flush, torch.zeros_like(code), code)
     c = code.view(n, -1)
     packed = (c[:, 0::2] | (c[:, 1::2] << 4)).contiguous()
-    return packed[:, :d // 2], sb.view(n, -1)[:, :(d + 31) // 32]
+    # 2026-12-16 修:scale 必须以 F8_E8M0 存储(与 DEPLOY 原生 MXFP4、
+    # 运行时 source_projection_fields 的 "F8_E8M0" 校验一致);
+    # sb = s+127 恰好就是 e8m0 的偏置指数字节,直接位视图转换。
+    # (旧版写 uint8,加载时报 Incorrect source-v3 tensor dtype/shape)
+    scale = sb.view(n, -1)[:, :(d + 31) // 32].view(torch.float8_e8m0fnu)
+    return packed[:, :d // 2], scale
 
 
 # =========================================================================
@@ -133,6 +138,10 @@ def decode_vq2(cb, pk, ods, n_out, n_in):
 
 def decode_mxfp4(codes, scale_bytes, n_out, n_in):
     """v3 MXFP4 字段 → 稠密 (n_out, n_in) fp32。"""
+    # 2026-12-16 修:scale 标准存储为 F8_E8M0(与 DEPLOY 原生 MXFP4 一致),
+    # 先 view 回原始字节再解码;兼容旧 U8 存法。
+    if scale_bytes.dtype != torch.uint8:
+        scale_bytes = scale_bytes.view(torch.uint8)
     grid = torch.tensor(_GRID)
     lo = (codes & 0xF).long()
     hi = (codes >> 4).long()
@@ -141,7 +150,6 @@ def decode_mxfp4(codes, scale_bytes, n_out, n_in):
         TILE, dim=1)[:, :n_in]
     return torch.where((idx4 >> 3) == 1, -1.0, 1.0) * \
         grid[idx4 & 7] * s
-
 
 # =========================================================================
 # VQ2 重新量化(基于 Hessian)
@@ -724,8 +732,11 @@ def phase_edit(args):
                     fmt_out = "BF16→MXFP4"
                 else:
                     fmt_out = "MXFP4"
+                # 2026-12-16 修:scale 须按 F8_E8M0 存储(source-v3 spec,
+                # 与 DEPLOY 原生 MXFP4 一致);E8M0 是 1 字节位型,直接 view。
                 tensors[f"{base}.weight"] = new_codes
-                tensors[f"{base}.scale"] = new_sbytes
+                tensors[f"{base}.scale"] = new_sbytes.view(
+                    torch.float8_e8m0fnu)
                 logger.info("  %s: W16 → MXFP4(%s)",
                             base.split(".")[-2], fmt_out)
                 # experts 清单同步(原 VQ2/BF16 目标转为 mxfp4 成员)

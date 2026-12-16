@@ -381,9 +381,13 @@ def main():
     # 旧 probe_stats.pt 无 final_out 键 → 报错提示重采,不静默回退。
     try:
         delta_final = paired_diff(torch.stack(stats["final_out"]))
-    except (KeyError, TypeError, RuntimeError):
-        raise SystemExit("probe_stats.pt 为旧口径(无 final_out);"
+    except KeyError:
+        raise SystemExit("probe_stats.pt 为旧口径(无 final_out 键);"
                          "请用新代码重新采集(--score-only 不可用)")
+    except (TypeError, RuntimeError):
+        raise SystemExit("probe_stats.pt 的 final_out 含 None/坏数据"
+                         "(12-10 中午前版本的 hook bug 产物);"
+                         "请清空 work 目录后重新采集")
 
     scored = []
     for li in range(n_layers):
