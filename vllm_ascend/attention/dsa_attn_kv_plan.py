@@ -108,9 +108,19 @@ class DsaAttnKvPlan:
         offset = torch.where(valid, slot_mapping % block_size, invalid)
         return torch.stack([block_idx, offset], dim=-1).to(torch.int32)
 
-    def dsa_kv_compress_scatter(self, cache: torch.Tensor, x: torch.Tensor | None, slot_mapping: torch.Tensor) -> None:
+    def dsa_kv_compress_scatter(
+        self, cache: torch.Tensor, x: torch.Tensor | None, slot_mapping: torch.Tensor, tier: str = "swa"
+    ) -> None:
         if x is None:
             return
+        # NOVA-style fake quantization hook: quantize-dequantize round-trip on
+        # the latent KV before it is scattered into the (still BF16) cache, so
+        # quantization accuracy can be measured before a real low-bit pool
+        # exists. No-op unless VLLM_ASCEND_NOVA_FAKE_QUANT=1. See
+        # vllm_ascend/nova_kv/fake_quant.py.
+        from vllm_ascend.nova_kv import maybe_fake_quant_kv
+
+        x = maybe_fake_quant_kv(x, cache, tier)
         if self.uses_sparse_flash_mla:
             if slot_mapping.ndim != 2 or slot_mapping.shape[-1] != 2:
                 raise ValueError(f"BF16 DSA slot_mapping must be [num_tokens, 2], got {tuple(slot_mapping.shape)}.")

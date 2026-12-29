@@ -71,6 +71,34 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # NOVA-style fake (simulated) KV-cache quantization on the DeepSeek-V4
+    # latent KV write path (quantize-dequantize round-trip, BF16 storage).
+    "VLLM_ASCEND_NOVA_FAKE_QUANT": lambda: bool(int(os.getenv("VLLM_ASCEND_NOVA_FAKE_QUANT", "0"))),
+    # Bit width: "2" / "3" / "4" / "8" (INT asymmetric min-max) or
+    # "fp8_e4m3" / "fp8_e5m2" (FP8 round-trip).
+    "VLLM_ASCEND_NOVA_BITS": lambda: os.getenv("VLLM_ASCEND_NOVA_BITS", "2"),
+    # Coordinates per scale group; 0 = one scale per whole latent row
+    # (NOVA's per-row V tier semantics).
+    "VLLM_ASCEND_NOVA_GROUP_SIZE": lambda: int(os.getenv("VLLM_ASCEND_NOVA_GROUP_SIZE", "0")),
+    # Percentile clip ratio before scaling; 1.0 disables (NOVA uses ~0.92-0.96
+    # with calibration; clip involves a sort, avoid it under cudagraph capture).
+    "VLLM_ASCEND_NOVA_CLIP_RATIO": lambda: float(os.getenv("VLLM_ASCEND_NOVA_CLIP_RATIO", "1.0")),
+    # Rotate with the Sylvester Hadamard of the latent size before quantizing
+    # (QuaRot-style zero-calibration rotation).
+    "VLLM_ASCEND_NOVA_HADAMARD": lambda: bool(int(os.getenv("VLLM_ASCEND_NOVA_HADAMARD", "1"))),
+    # "all": quantize every latent KV write (SWA + compressed index KV);
+    # "swa": only the 3-D [T, 1, head_dim] SWA latent writes;
+    # "compress": only the 2-D compressed index KV writes (SWA main KV stays BF16).
+    "VLLM_ASCEND_NOVA_SCOPE": lambda: os.getenv("VLLM_ASCEND_NOVA_SCOPE", "all"),
+    # Log every distinct cache-tensor write shape once (tier identification).
+    "VLLM_ASCEND_NOVA_DEBUG": lambda: bool(int(os.getenv("VLLM_ASCEND_NOVA_DEBUG", "0"))),
+    # NOVA group-VQ tier (set BITS="vq"): path to the codebook trained by
+    # `python3 -m vllm_ascend.nova_kv.train_vq` from collected latents.
+    "VLLM_ASCEND_NOVA_VQ_CODEBOOK": lambda: os.getenv("VLLM_ASCEND_NOVA_VQ_CODEBOOK", None),
+    # Collect per-layer latents on the KV write path (calibration for VQ);
+    # writes <dump_dir>/latent_<ordinal>.pt, then train offline.
+    "VLLM_ASCEND_NOVA_VQ_COLLECT": lambda: bool(int(os.getenv("VLLM_ASCEND_NOVA_VQ_COLLECT", "0"))),
+    "VLLM_ASCEND_NOVA_VQ_DUMP_DIR": lambda: os.getenv("VLLM_ASCEND_NOVA_VQ_DUMP_DIR", "/home/w00608002/weight/nova_vq"),
 }
 
 # end-env-vars-definition

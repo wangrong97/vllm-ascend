@@ -1743,6 +1743,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                         compress_kv_cache,
                         compressed_kv,
                         compress_slot_mapping,
+                                       tier="compress",
                     )
 
             overlap_plan = IndexerOverlapPlan(
@@ -1773,6 +1774,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                 compress_kv_cache,
                 compressed_kv,
                 compress_slot_mapping,
+                       tier="compress",
             )
         return None
 
